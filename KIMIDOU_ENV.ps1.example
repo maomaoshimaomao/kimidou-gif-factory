@@ -1,0 +1,32 @@
+# Copy this file to KIMIDOU_ENV.ps1 and customize KIMIDOU_GIF_DIR for your machine.
+# KIMIDOU_ENV.ps1 is git-ignored so local paths are never pushed to GitHub.
+
+$KimidouRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $env:KIMIDOU_GIF_DIR) {
+    $env:KIMIDOU_GIF_DIR = Join-Path $KimidouRoot 'output_gifs'
+}
+$KimidouPy = Join-Path $KimidouRoot 'work\shared\.venv311\Scripts\python.exe'
+$DefaultCookies = Join-Path $KimidouRoot 'work\.bili_cookies.txt'
+if (-not $env:KIMIDOU_BILI_COOKIES -and (Test-Path $DefaultCookies)) {
+    $env:KIMIDOU_BILI_COOKIES = $DefaultCookies
+}
+
+# Optional: add extra allowed Bilibili creator UIDs ("UID:Name,UID2:Name2")
+# $env:KIMIDOU_AUTHORS = "21084648:老吴TV,1249005795:青椒基米斗"
+
+Write-Host "KIMIDOU_GIF_DIR = $env:KIMIDOU_GIF_DIR" -ForegroundColor Green
+Write-Host "Python 3.11     = $KimidouPy" -ForegroundColor Cyan
+if ($env:KIMIDOU_BILI_COOKIES -and (Test-Path $env:KIMIDOU_BILI_COOKIES)) {
+    Write-Host "Bili Cookies    = Configured ($env:KIMIDOU_BILI_COOKIES)" -ForegroundColor Green
+} else {
+    Write-Host "Bili Cookies    = Not set (public fallback; run kimidou_cli.py login for 1080P)" -ForegroundColor Yellow
+}
+Write-Host ""
+Write-Host "Quick commands (V1.0 unified CLI):" -ForegroundColor Yellow
+Write-Host "  & `"$KimidouPy`" -B `"$KimidouRoot\kimidou_cli.py`" status"
+Write-Host "  & `"$KimidouPy`" -B `"$KimidouRoot\kimidou_cli.py`" init-workspace"
+Write-Host "  & `"$KimidouPy`" -B `"$KimidouRoot\kimidou_cli.py`" init-round <N> --count 35"
+Write-Host "  & `"$KimidouPy`" -B `"$KimidouRoot\kimidou_cli.py`" acquire <N> --from-leads --target-count 24 --skip-unavailable"
+Write-Host "  & `"$KimidouPy`" -B `"$KimidouRoot\kimidou_cli.py`" review <N> <BV1...> focus a <start> <end>"
+Write-Host "  & `"$KimidouPy`" -B `"$KimidouRoot\kimidou_cli.py`" review <N> <BV1...> render final_01 <start> <end> <x0> <y0> <x1> <y1>"
+Write-Host "  & `"$KimidouPy`" -B `"$KimidouRoot\kimidou_cli.py`" finalize <N> --cleanup --gallery --check-caps"

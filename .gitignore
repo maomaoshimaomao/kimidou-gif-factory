@@ -1,0 +1,57 @@
+# === Local secrets & Bilibili login state (NEVER COMMIT) ===
+work/.bili_cookies.txt
+work/.bili_session.json
+*.cookies
+*cookies*.txt
+*bili_qr*.png
+
+# === Local machine env & personal paths ===
+KIMIDOU_ENV.ps1
+review_gallery.html
+output_gifs/
+
+# === Python environments & caches ===
+work/shared/.venv*/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# === Model weights & large binary media ===
+work/models/*.onnx
+work/models/*.pt
+work/shared/sam/*.pt
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.gif
+*.jpg
+*.jpeg
+*.png
+
+# === Local production ledgers, caches & round artifacts ===
+work/CURRENT_STATE.json
+work/v24/production_batch/.publication.lock
+work/v24/production_batch/.pending_publication.json
+work/v24/production_batch/catalog.json
+work/v24/production_batch/coverage.json
+work/v24/production_batch/published.json
+work/v24/production_batch/quality_hold.json
+work/v24/production_batch/next_unprocessed_leads.json
+work/v24/production_batch/resume_round*/
+work/v24/production_batch/resume*_review_*/
+work/v24/production_batch/completed_cleanup/
+work/v24/production_batch/cull_hold/
+work/v24/production_batch/quality_repair*/
+work/v24/production_batch/length_review_*/
+work/v24/production_batch/length_revision/
+work/v24/production_batch/*.resume_public.html
+work/v24/FREEZE.json
+work/v23/FREEZE.json
+
+# === OS / editor noise ===
+.DS_Store
+Thumbs.db
+desktop.ini

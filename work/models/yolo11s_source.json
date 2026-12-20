@@ -1,0 +1,13 @@
+{
+  "type": "community ONNX export",
+  "download": "https://huggingface.co/unileon-robotics/YOLO11-ONNX/resolve/main/yolo11s.onnx",
+  "dog_class": 16,
+  "input": "images float32 [1,3,480,640]",
+  "upstream": "https://huggingface.co/Ultralytics/YOLO11",
+  "license": "AGPL-3.0 (model metadata and exporter model card)",
+  "output": "output0 float32 [1,84,6300]",
+  "cat_class": 15,
+  "sha256": "ade501f5c53ea4c771e2c014c86ff79e187698ec9d56442473b4f00a73c8fbc3",
+  "source": "https://huggingface.co/unileon-robotics/YOLO11-ONNX",
+  "model": "YOLO11s"
+}
