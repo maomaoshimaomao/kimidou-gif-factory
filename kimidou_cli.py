@@ -309,6 +309,15 @@ def cmd_gallery(_args) -> int:
     return _run_py(BATCH_DIR / "build_review_gallery.py", [])
 
 
+def cmd_browse(args) -> int:
+    cmd = ["--port", str(args.port)]
+    if args.dir:
+        cmd.extend(["--dir", args.dir])
+    if args.no_open:
+        cmd.append("--no-open")
+    return _run_py(REPO_ROOT / "gif_browser.py", cmd)
+
+
 def cmd_local_prepare(args) -> int:
     cmd = ["prepare", str(Path(args.video).resolve()), str(Path(args.run_dir).resolve())]
     if not args.with_sam:
@@ -378,6 +387,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("gallery", help="Rebuild review_gallery.html.")
     s.set_defaults(func=cmd_gallery)
+
+    s = sub.add_parser("browse", help="Launch the local visual GIF browser with categories & 1-click clipboard copy.")
+    s.add_argument("--dir", default=None, help="Optional GIF folder override")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--no-open", action="store_true")
+    s.set_defaults(func=cmd_browse)
 
     s = sub.add_parser("local-prepare", help="Prepare a local video file for single-video review/render.")
     s.add_argument("video")

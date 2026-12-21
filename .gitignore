@@ -33,6 +33,7 @@ work/shared/sam/*.pt
 
 # === Local production ledgers, caches & round artifacts ===
 work/CURRENT_STATE.json
+work/gif_user_tags.json
 work/v24/production_batch/.publication.lock
 work/v24/production_batch/.pending_publication.json
 work/v24/production_batch/catalog.json

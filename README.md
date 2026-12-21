@@ -77,7 +77,17 @@ python -B kimidou_cli.py review 1 BV1xxxxxxxxx record \
 python -B kimidou_cli.py finalize 1 --cleanup --gallery --check-caps
 ```
 
-### 4. 本地单视频模式（无需 B 站）
+### 4. 可视化选图台（日常找图发微信，免翻文件夹）
+
+双击根目录的 `打开GIF图库.bat`，或运行：
+```bash
+python -B kimidou_cli.py browse
+```
+自动在浏览器打开本地可视化选图台：
+- 自动归类为 **炸毛威吓 / 趣味打斗 / 表情反应 / 整活日常 / 跨物种 / 萌趣互动** 6 大类，支持关键词搜索、按作者筛选、收藏夹与手动改分类（保存在本地 `work/gif_user_tags.json`）。
+- 每张动图支持 **📋 复制GIF文件**（Windows 直接写入系统剪贴板，去微信/QQ/飞书按 `Ctrl+V` 即发）与 **📂 一键在资源管理器中定位**。
+
+### 5. 本地单视频模式（无需 B 站）
 
 ```bash
 python -B kimidou_cli.py local-prepare ./path/to/video.mp4 ./work/local_run_01

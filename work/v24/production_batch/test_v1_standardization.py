@@ -16,8 +16,12 @@ for p in (REPO_ROOT, PB):
 import acquire_public_template as acq
 import cleanup_completed_batch as cleanup
 import finalize_reviewed_rounds as finalize
+import gif_browser
 import kimidou_cli
 import publish_batch as pub
+import threading
+from urllib.request import Request, urlopen
+import json as _json
 
 
 class V1StandardizationTests(unittest.TestCase):
@@ -141,6 +145,86 @@ class V1StandardizationTests(unittest.TestCase):
                 acq.main(["--round", "7", "--prebuild-overview", str(rev_dir), "--skip-unavailable", "21084648", "BV1234567890"])
             self.assertTrue((bdir / "resume_round7" / "verified_catalog.json").is_file())
             self.assertFalse((root / "21084648").exists())
+
+    def test_gif_browser_categories_security_and_meta_persistence(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            gdir = root / "gifs"
+            gdir.mkdir()
+            g1 = gdir / "2026-12-19_老吴TV_BV1axUzzBEQy_01.gif"
+            g2 = gdir / "2026-12-14_老吴TV_BV1jzCXzzEsY_01.gif"
+            frames = [Image.new("RGB", (12, 12), c) for c in ("red", "blue")]
+            frames[0].save(g1, save_all=True, append_images=frames[1:], duration=100)
+            frames[0].save(g2, save_all=True, append_images=frames[1:], duration=100)
+
+            pub_path = root / "published.json"
+            pub_path.write_text(
+                _json.dumps(
+                    [
+                        {
+                            "filename": g1.name,
+                            "title": "基米变身棘背龙击退大狗",
+                            "category": "炸毛吓狗",
+                            "publisher": "老吴TV",
+                            "published_date": "2026-12-19",
+                            "gif_bytes": g1.stat().st_size,
+                            "gif_frames": 2,
+                        },
+                        {
+                            "filename": g2.name,
+                            "title": "小狸花吊打布偶猫",
+                            "category": "趣味打斗",
+                            "publisher": "老吴TV",
+                            "published_date": "2026-12-14",
+                            "gif_bytes": g2.stat().st_size,
+                            "gif_frames": 2,
+                        },
+                    ],
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            tags_path = root / "user_tags.json"
+
+            # Path traversal negative test
+            with self.assertRaises(ValueError):
+                gif_browser.safe_gif_path(gdir, "../secret.gif")
+            with self.assertRaises(FileNotFoundError):
+                gif_browser.safe_gif_path(gdir, "missing.gif")
+
+            # Live HTTP server check
+            srv = gif_browser.create_server(gdir, port=0, published_path=pub_path, user_tags_path=tags_path)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/api/items", timeout=5) as resp:
+                    doc = _json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(doc["total"], 2)
+                cats = {it["filename"]: it["category"] for it in doc["items"]}
+                self.assertEqual(cats[g1.name], "跨物种")
+                self.assertEqual(cats[g2.name], "趣味打斗")
+
+                # Update favorite + category via POST /api/meta
+                req = Request(
+                    f"http://127.0.0.1:{port}/api/meta",
+                    data=_json.dumps({"filename": g1.name, "category": "炸毛威吓", "favorite": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=5) as resp:
+                    updated = _json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(updated["ok"])
+
+                with urlopen(f"http://127.0.0.1:{port}/api/items", timeout=5) as resp:
+                    doc2 = _json.loads(resp.read().decode("utf-8"))
+                g1_item = next(it for it in doc2["items"] if it["filename"] == g1.name)
+                self.assertEqual(g1_item["category"], "炸毛威吓")
+                self.assertTrue(g1_item["favorite"])
+                self.assertEqual(doc2["favorites"], 1)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
