@@ -19,9 +19,10 @@ This skill is **agent-agnostic**: Claude Code, Codex, Cursor, Antigravity, Gemin
 3. **High-Fun Comedy / Action Bar** *(Zero Filler)*:
    - **ACCEPT**: Unmistakable visual comedy, surprise, dramatic confrontation, expressive micro-reactions, or complete physical gags readable even muted (e.g., arched crab-walk scaring a dog, dangling while chewing a giant meat strip, cardboard divider cutting off "Bluetooth eye-contact", tiny cat flipping a giant cat with fluff flying, cat meditating under a waterfall, disgusted foot-sniff gag, standing zombie-walk into mega-arch).
    - **REJECT**: Slow single-cat walking (`单猫缓慢走路`), ordinary unremarkable 2-cat tussling (`普通缠斗`), truncated/incomplete actions (`过短/动作不全`), dark blurry night scenes (`暗糊`), distant tiny subjects, gruesome content, static staring, or camera shake masquerading as motion.
-4. **HD Sweet-Spot & Anti-Stutter Caps** *(Default in `source_review.py render`)*:
+4. **Action Completeness First, Then HD Sweet-Spot & Anti-Stutter Caps** *(Default in `source_review.py render`)*:
+   - **Never chop an ongoing gag/confrontation in half just to hit 4–5 MiB!** Always capture the full single-shot arc (`setup -> peak action -> reaction / settle`, typically `2.5s–6.0s` when the source keeps playing cleanly without cuts or dead static).
    - Encoder: FFmpeg `palettegen(stats_mode=diff) + paletteuse(dither=bayer:bayer_scale=4)`, forced `256` colors, adaptive original-speed cadence (`content_speed=1`, `concatenated_segments=1`).
-   - Resolution-first sweet spot: width `448–540 px`, target ~`3.2–5.8 MiB`, hard anti-stutter ceiling `width <= 540`, `width * height <= 325,000`, `fps <= 18.5`.
+   - Resolution-first sweet spot: width `384–540 px` (for `2.5–3.8s` aim `448–540 px` / `3.2–6.8 MiB`; for longer `4.0–6.2s` full arcs step width to `384–460 px` and `11–14 fps` to stay around `5.0–8.5 MiB`), hard anti-stutter ceiling `width <= 540`, `width * height <= 325,000`, `fps <= 18.5`.
 5. **Disk Hygiene & Auto-Cleanup**: Always run `finalize` with `--cleanup` so rejected raw `.mp4` files and intermediate review sheets are reclaimed immediately after verified publication.
 
 ---
@@ -76,7 +77,7 @@ python -B kimidou_cli.py acquire <N> --from-leads --target-count 24 --skip-unava
    ```bash
    python -B kimidou_cli.py review <N> <BVID> focus a <start_s> <end_s>
    ```
-3. **Lock tight action window & zero-watermark crop** (`x0 y0 x1 y1` read directly from the focus ruler, typically `1.8s–2.6s` capturing setup -> peak gag -> reaction):
+3. **Lock full-arc action window & zero-watermark crop** (`x0 y0 x1 y1` read directly from the focus ruler; capture the entire continuous `setup -> climax -> reaction/settle` beat — typically `2.5s–6.0s`, checking 2–3s after the first peak so you never truncate the payoff):
    ```bash
    python -B kimidou_cli.py review <N> <BVID> render final_01 <start_s> <end_s> <x0> <y0> <x1> <y1>
    ```
