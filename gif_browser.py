@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import urllib.parse
@@ -72,16 +73,48 @@ def classify_item(raw_category: str = "", title: str = "", filename: str = "") -
     return "萌趣互动"
 
 
+def _dir_from_env_ps1(env_ps1: Path = REPO_ROOT / "KIMIDOU_ENV.ps1") -> Path | None:
+    if not env_ps1.is_file():
+        return None
+    try:
+        text = env_ps1.read_text(encoding="utf-8-sig")
+    except Exception:
+        return None
+    m = re.search(r"""\$env:KIMIDOU_GIF_DIR\s*=\s*['"]([^'"]+)['"]""", text)
+    if not m:
+        return None
+    candidate = Path(m.group(1).strip())
+    return candidate.resolve() if candidate.is_dir() else None
+
+
+def _dir_from_published(published_path: Path = DEFAULT_PUBLISHED) -> Path | None:
+    rows = _load_json(published_path, [])
+    for row in reversed(rows):
+        if not isinstance(row, dict):
+            continue
+        pf = row.get("published_file")
+        if pf:
+            parent = Path(pf).parent
+            if parent.is_dir():
+                return parent.resolve()
+    return None
+
+
 def resolve_gif_dir(explicit: str | Path | None = None) -> Path:
     if explicit:
         return Path(explicit).resolve()
     env = os.environ.get("KIMIDOU_GIF_DIR", "").strip()
     if env:
-        return Path(env).resolve()
-    local_out = REPO_ROOT / "output_gifs"
-    if local_out.is_dir():
-        return local_out.resolve()
-    return local_out.resolve()
+        p = Path(env).resolve()
+        if p.is_dir():
+            return p
+    from_ps1 = _dir_from_env_ps1()
+    if from_ps1 is not None:
+        return from_ps1
+    from_pub = _dir_from_published()
+    if from_pub is not None:
+        return from_pub
+    return (REPO_ROOT / "output_gifs").resolve()
 
 
 def _load_json(path: Path, default):
