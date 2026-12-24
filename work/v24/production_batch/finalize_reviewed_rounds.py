@@ -240,7 +240,7 @@ def main(round_ids, *, cleanup=False, rebuild_gallery=False):
                 raise RuntimeError("Publication succeeded, but cleanup has pending files. See the cleanup receipt.")
     if rebuild_gallery:
         import build_review_gallery
-        build_review_gallery.main()
+        build_review_gallery.build()
     print(json.dumps(dict(rounds=round_ids, acquired=result["real_sources"], added=result["added"],
                           total=result["total_gifs"], pending=len(result["pending"]),
                           result=str(result_path)), ensure_ascii=False))

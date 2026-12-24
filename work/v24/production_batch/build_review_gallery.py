@@ -666,5 +666,8 @@ render();
     print(json.dumps(dict(html=str(OUT_HTML), audit=str(OUT_AUDIT_JSON), counts=counts), ensure_ascii=False))
 
 
+main = build
+
+
 if __name__ == "__main__":
     build()
