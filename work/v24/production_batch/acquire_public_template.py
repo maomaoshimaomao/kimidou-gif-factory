@@ -259,7 +259,14 @@ def acquire(v, output, overview_dest=None):
 def checkpoint(output):
     temp = HERE / 'verified_catalog.pending.json'
     temp.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding='utf-8')
-    temp.replace(CATALOG)
+    for attempt in range(6):
+        try:
+            temp.replace(CATALOG)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.35 * (attempt + 1))
 
 
 def run_overview_radar(v, overview_dest):
