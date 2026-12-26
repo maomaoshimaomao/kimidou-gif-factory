@@ -6,7 +6,13 @@ import json,math,sys
 import av,cv2
 from PIL import Image
 BASE=Path(__file__).resolve().parent
-from compact_gif import export_profile, measure_profile_bytes
+from compact_gif import (
+    adaptive_schedule,
+    compute_adaptive_signatures,
+    encode_selected_gif_bytes,
+    export_profile,
+    measure_profile_bytes,
+)
 
 class _IndexMismatch(Exception):
     pass
@@ -183,6 +189,22 @@ def export_cycle(source,start,end,crop,directory,*,gif_cadence='uniform',gif_wid
     return result
 
 
+def _write_prebuilt_cycle(source,start,end,crop,directory,rows,size,boundaries,prebuilt,*,gif_colors,gif_fps,bayer_scale,sweet_spot=None):
+    directory=Path(directory)
+    if directory.exists():raise FileExistsError('Preserve previous versions; choose a new directory')
+    directory.mkdir(parents=True)
+    gif=export_profile(None,boundaries,directory/'clip.gif',prebuilt['width'],gif_colors,gif_fps,
+                       cadence='adaptive',encoder=prebuilt['encoder'],bayer_scale=bayer_scale,prebuilt=prebuilt)
+    result=dict(source=str(source),start=start,end=end,crop=crop,source_size=list(size),native_frames=len(rows),duration_seconds=end-start,
+        source_frames=rows,preview_file=None,preview_size=[prebuilt['width'],prebuilt['height']],gif=gif,
+        content_speed=1,source_frames_interpolated=False,concatenated_segments=1,source_end_exclusive=True)
+    if sweet_spot is not None:
+        result['sweet_spot']=sweet_spot
+    (directory/'audit.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
+    print(directory.name,'native_frames',len(rows),'seconds',round(end-start,4),'GIF_bytes',gif['bytes'],flush=True)
+    return result
+
+
 def export_sweet_spot_cycle(source,start,end,crop,directory,*,native_timestamps=None,write_mp4_preview=False,
                             min_bytes=3*1024*1024,sweet_low=4*1024*1024,sweet_target=int(4.55*1024*1024),
                             sweet_high=5*1024*1024,hard_max=int(5.25*1024*1024),force_256_colors=False,
@@ -197,34 +219,56 @@ def export_sweet_spot_cycle(source,start,end,crop,directory,*,native_timestamps=
     eff_max_w=min(crop_w,max_width_cap,max(min(360,crop_w),area_w))
     eff_max_w=max(2,eff_max_w//2*2)
     eff_min_w=min(eff_max_w,max(2,int(min_width_floor)//2*2)) if min_width_floor else 0
-    rows,rgb_frames,_=_decode_native_crops(source,start,end,crop,native_timestamps=native_timestamps)
+    rows,rgb_frames,size=_decode_native_crops(source,start,end,crop,native_timestamps=native_timestamps)
     boundaries=[r['local_pts_us'] for r in rows]+[round((end-start)*1e6)]
     if min(b-a for a,b in zip(boundaries,boundaries[1:]))<=0:raise ValueError('Positive native presentation duration required')
-    resized_cache={}
+    signatures=compute_adaptive_signatures(rgb_frames)
+    schedule_cache={}
     measure_cache={}
+
+    def schedule_for(fps):
+        if fps not in schedule_cache:
+            schedule_cache[fps]=adaptive_schedule(rgb_frames,boundaries,fps,signatures=signatures)
+        return schedule_cache[fps]
 
     def eval_profile(w,colors,fps,palette_thumb):
         w_even=min(eff_max_w,max(2,int(w)//2*2))
         key=(w_even,colors,fps,palette_thumb,encoder,bayer_scale)
         if key not in measure_cache:
-            if w_even not in resized_cache:
-                resized_cache[w_even]=_resize_like_prepare_clip(rgb_frames,raw_w,raw_h,w_even)
-            measure_cache[key]=measure_profile_bytes(
-                resized_cache[w_even],boundaries,w_even,colors,fps,cadence='adaptive',
-                palette_thumb=palette_thumb,encoder=encoder,bayer_scale=bayer_scale)
+            indices,durations=schedule_for(fps)
+            target_w=max(2,min(raw_w,w_even)//2*2)
+            target_h=max(2,int(round(raw_h*target_w/raw_w))//2*2)
+            target=(target_w,target_h)
+            resized=[Image.fromarray(cv2.resize(rgb_frames[i],target,interpolation=cv2.INTER_AREA)) for i in indices]
+            raw,used_enc=encode_selected_gif_bytes(
+                resized,durations,colors,palette_thumb=palette_thumb,encoder=encoder,bayer_scale=bayer_scale)
+            measure_cache[key]=dict(
+                bytes=len(raw),width=target[0],height=target[1],colors=colors,fps=fps,
+                frames_selected=len(indices),encoder=used_enc,
+                raw_bytes=raw,indices=indices,durations=durations)
         return measure_cache[key]
 
-    baseline=eval_profile(min(360,eff_max_w),192,15,96)
-    if baseline['bytes']>=min_bytes and eff_min_w<=0:
-        c_colors=256 if force_256_colors else 192
-        c_thumb=160 if force_256_colors else 96
-        result=export_cycle(source,start,end,crop,directory,gif_cadence='adaptive',gif_width=360,gif_colors=c_colors,
-                            native_timestamps=native_timestamps,write_mp4_preview=write_mp4_preview,
-                            gif_fps=15,palette_thumb=c_thumb,single_step_resize=True,
-                            encoder=encoder,bayer_scale=bayer_scale)
-        result['sweet_spot']=dict(escalated=False,baseline_bytes=baseline['bytes'],force_256_colors=bool(force_256_colors),encoder=encoder)
-        (directory/'audit.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
-        return result
+    baseline_bytes=None
+    if eff_min_w<=0:
+        baseline=eval_profile(min(360,eff_max_w),192,15,96)
+        baseline_bytes=baseline['bytes']
+        if baseline['bytes']>=min_bytes:
+            c_colors=256 if force_256_colors else 192
+            c_thumb=160 if force_256_colors else 96
+            ss_meta=dict(escalated=False,baseline_bytes=baseline_bytes,force_256_colors=bool(force_256_colors),
+                         encoder=encoder,probes_run=len(measure_cache))
+            if not write_mp4_preview:
+                win=eval_profile(min(360,eff_max_w),c_colors,15,c_thumb)
+                ss_meta['probes_run']=len(measure_cache)
+                return _write_prebuilt_cycle(source,start,end,crop,directory,rows,size,boundaries,win,
+                                             gif_colors=c_colors,gif_fps=15,bayer_scale=bayer_scale,sweet_spot=ss_meta)
+            result=export_cycle(source,start,end,crop,directory,gif_cadence='adaptive',gif_width=360,gif_colors=c_colors,
+                                native_timestamps=native_timestamps,write_mp4_preview=write_mp4_preview,
+                                gif_fps=15,palette_thumb=c_thumb,single_step_resize=True,
+                                encoder=encoder,bayer_scale=bayer_scale)
+            result['sweet_spot']=ss_meta
+            (directory/'audit.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
+            return result
 
     evaluated=[]
     def probe(w,fps):
@@ -239,30 +283,62 @@ def export_sweet_spot_cycle(source,start,end,crop,directory,*,native_timestamps=
         if full_15['bytes']<=sweet_high:
             best_w,best_fps=full_15['width'],15
         else:
-            # Resolution-first: when min_fps_floor < 15, try lowering fps (14->12) at full sharpness before shrinking width
+            # Resolution-first: estimate highest fps in [min_fps_floor, 14] that fits <= sweet_high
             chosen=None
-            if min_fps_floor<15:
-                for f_try in range(14,max(10,int(min_fps_floor))-1,-1):
-                    mf=probe(eff_max_w,f_try)
-                    if mf['bytes']<=sweet_high:
-                        chosen=(mf['width'],f_try)
-                        break
+            fps_floor=max(10,int(min_fps_floor))
+            if fps_floor<15:
+                f_est=max(fps_floor,min(14,math.floor(15.0*sweet_high/max(1,full_15['bytes']))))
+                m_est=probe(eff_max_w,f_est)
+                if m_est['bytes']<=sweet_high:
+                    best_f=f_est
+                    for f_up in range(f_est+1,15):
+                        m_up=probe(eff_max_w,f_up)
+                        if m_up['bytes']<=sweet_high:
+                            best_f=f_up
+                        else:
+                            break
+                    chosen=(m_est['width'],best_f)
+                elif f_est>fps_floor:
+                    # Step down directly to fps_floor; if that fits, check one step up if space exists
+                    m_fl=probe(eff_max_w,fps_floor)
+                    if m_fl['bytes']<=sweet_high:
+                        best_f=fps_floor
+                        for f_up in range(fps_floor+1,f_est):
+                            m_up=probe(eff_max_w,f_up)
+                            if m_up['bytes']<=sweet_high:
+                                best_f=f_up
+                            else:
+                                break
+                        chosen=(m_fl['width'],best_f)
             if chosen is not None:
                 best_w,best_fps=chosen
             else:
                 search_fps=max(10,min(15,int(min_fps_floor)))
                 lo=eff_min_w if eff_min_w>0 else min(360,eff_max_w)
                 hi=eff_max_w
-                probe(lo,search_fps)
-                for _ in range(6):
-                    if hi-lo<4:break
-                    mid=((lo+hi)//2)//2*2
-                    if mid<=lo or mid>=hi:break
-                    m=probe(mid,search_fps)
-                    if m['bytes']<sweet_target:
-                        lo=mid
-                    else:
-                        hi=mid
+                m_lo=probe(lo,search_fps)
+                m_hi=probe(hi,search_fps)
+                # Only search between lo and hi when lo is strictly below sweet_target < hi
+                if m_lo['bytes']<sweet_target and hi-lo>=4:
+                    b_lo,b_hi=m_lo['bytes'],m_hi['bytes']
+                    for _ in range(4):
+                        if hi-lo<4:break
+                        if b_hi>b_lo and b_lo<sweet_target<b_hi:
+                            ratio=(sweet_target-b_lo)/(b_hi-b_lo)
+                            w_pred=int(math.sqrt(lo*lo+ratio*(hi*hi-lo*lo)))//2*2
+                            mid=max(lo+2,min(hi-2,w_pred))
+                        else:
+                            mid=((lo+hi)//2)//2*2
+                        if mid<=lo or mid>=hi:
+                            mid=((lo+hi)//2)//2*2
+                            if mid<=lo or mid>=hi:break
+                        m=probe(mid,search_fps)
+                        if sweet_low<=m['bytes']<=sweet_high and abs(m['bytes']-sweet_target)<=0.05*sweet_target:
+                            break
+                        if m['bytes']<sweet_target:
+                            lo,b_lo=mid,m['bytes']
+                        else:
+                            hi,b_hi=mid,m['bytes']
                 # Prefer candidates meeting eff_min_w floor if any fit within hard_max
                 pool=([c for c in evaluated if c[0]>=eff_min_w] or evaluated) if eff_min_w>0 else evaluated
                 in_band=[c for c in pool if sweet_low<=c[2]<=sweet_high]
@@ -298,14 +374,20 @@ def export_sweet_spot_cycle(source,start,end,crop,directory,*,native_timestamps=
         else:
             best_w,best_fps,_=min(evaluated,key=lambda c:abs(c[2]-sweet_target))
 
+    ss_meta=dict(escalated=True,baseline_bytes=baseline_bytes,
+                 chosen_width=best_w,chosen_colors=256,chosen_fps=best_fps,
+                 eff_max_width=eff_max_w,eff_min_width=eff_min_w,
+                 max_fps_cap=max_fps_cap,min_fps_floor=min_fps_floor,
+                 encoder=encoder,bayer_scale=bayer_scale,probes_run=len(measure_cache))
+    if not write_mp4_preview:
+        win=eval_profile(best_w,256,best_fps,160)
+        ss_meta['probes_run']=len(measure_cache)
+        return _write_prebuilt_cycle(source,start,end,crop,directory,rows,size,boundaries,win,
+                                     gif_colors=256,gif_fps=best_fps,bayer_scale=bayer_scale,sweet_spot=ss_meta)
     result=export_cycle(source,start,end,crop,directory,gif_cadence='adaptive',gif_width=best_w,gif_colors=256,
                         native_timestamps=native_timestamps,write_mp4_preview=write_mp4_preview,
                         gif_fps=best_fps,palette_thumb=160,single_step_resize=True,
                         encoder=encoder,bayer_scale=bayer_scale)
-    result['sweet_spot']=dict(escalated=True,baseline_bytes=baseline['bytes'],
-                              chosen_width=best_w,chosen_colors=256,chosen_fps=best_fps,
-                              eff_max_width=eff_max_w,eff_min_width=eff_min_w,
-                              max_fps_cap=max_fps_cap,min_fps_floor=min_fps_floor,
-                              encoder=encoder,bayer_scale=bayer_scale)
+    result['sweet_spot']=ss_meta
     (directory/'audit.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
     return result

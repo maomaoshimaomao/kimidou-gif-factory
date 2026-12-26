@@ -1,13 +1,16 @@
 """Reusable source review for batch production. An export is a draft until reviewed."""
 import argparse
 from bisect import bisect_left
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
 
 import av
+import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -15,6 +18,25 @@ BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE.parent.parent / "shared"))
 sys.path.insert(0, str(BASE.parent))
 from review_media import make_export_packets
+
+_TV_LUMA_FORMATS = frozenset({"yuv420p", "yuv422p", "yuv444p", "nv12"})
+_PLANAR_LUMA_FORMATS = _TV_LUMA_FORMATS | frozenset({"yuvj420p", "yuvj422p", "yuvj444p", "gray"})
+
+
+def decode_thread_count() -> int:
+    return min(4, max(2, os.cpu_count() or 2))
+
+
+def luma_80x80(frame):
+    """Extract an 80x80 int16 luminance tile directly from the Y plane (no sws_scale overhead)."""
+    fmt = frame.format.name
+    if fmt in _PLANAR_LUMA_FORMATS:
+        plane = frame.planes[0]
+        arr = np.frombuffer(plane, dtype=np.uint8).reshape(plane.height, plane.line_size)[:, :plane.width]
+        gray = cv2.resize(arr, (80, 80), interpolation=cv2.INTER_AREA).astype(np.int16)
+        scale = (255.0 / 219.0) if fmt in _TV_LUMA_FORMATS else 1.0
+        return gray, scale
+    return frame.reformat(width=80, height=80, format="gray").to_ndarray().astype(np.int16), 1.0
 
 
 def overview_frames(samples, thumbnail):
@@ -131,11 +153,11 @@ def prepare(source, dest, expected_frames=None):
             instant = float(frame.pts * frame.time_base)
             if times and instant <= times[-1]:
                 raise ValueError("Source PTS must increase")
-            gray = frame.reformat(width=80, height=80, format="gray").to_ndarray().astype(np.int16)
+            gray, luma_scale = luma_80x80(frame)
             score = 0.0
             if previous is not None:
                 tiles = np.abs(gray - previous).reshape(5, 16, 5, 16).mean(axis=(1, 3))
-                score = float(tiles.max() - np.median(tiles))
+                score = float(tiles.max() - np.median(tiles)) * luma_scale
             previous = gray
             times.append(instant)
             scores.append(round(score, 3))
@@ -143,7 +165,7 @@ def prepare(source, dest, expected_frames=None):
 
     with av.open(str(source)) as container:
         stream = container.streams.video[0]
-        stream.codec_context.thread_count = 2
+        stream.codec_context.thread_count = decode_thread_count()
         frames = overview_frames(samples(container, stream), thumbnail)
     if len(times) < 2 or (expected_frames is not None and len(times) != expected_frames):
         raise ValueError("Source frame count differs from the verified source")
@@ -237,6 +259,181 @@ def record(review_dir, row, data, note, accepted):
     return dict(reviewed_sources=len(results["videos"]), accepted_clips=len(results["clips"]))
 
 
+def _resolve_verified_source(round_id: int, bvid: str):
+    if not re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid):
+        raise ValueError(f"Invalid Bilibili video ID: {bvid}")
+    root = BASE / f"resume_round{round_id}"
+    catalog = json.loads((root / "verified_catalog.json").read_text(encoding="utf-8-sig"))
+    row = next((entry for entry in catalog["videos"] if entry["bvid"] == bvid), None)
+    if not row or not (row["complete"] and row["native_pts_strict"] and row["download"] == 1):
+        raise ValueError(f"Verified complete downloadable source required for {bvid}")
+    source = (root / "raw" / f"{bvid}.mp4").resolve(strict=True)
+    if source != Path(row["raw"]).resolve() or source.stat().st_size != row["bytes"]:
+        raise ValueError(f"Source differs from its acquisition record for {bvid}")
+    return row, source
+
+
+def render_clip_job(
+    review_dir: Path,
+    round_id: int,
+    bvid: str,
+    label: str,
+    start: float,
+    end: float,
+    crop: list[int],
+    *,
+    width: int | None = None,
+    colors: int | None = None,
+    fps: int | None = None,
+    no_sweet_spot: bool = False,
+    with_radar: bool = False,
+    preloaded_source: Path | None = None,
+    preloaded_times: list[float] | None = None,
+) -> dict:
+    from render_cycle import export_cycle, export_sweet_spot_cycle
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", label) or label == "source_review":
+        raise ValueError(f"Invalid clip label: {label}")
+    if not (0 <= float(start) < float(end) < math.inf):
+        raise ValueError(f"Ordered finite interval required for {bvid}/{label}")
+    crop_ints = [int(v) for v in crop]
+    if len(crop_ints) != 4:
+        raise ValueError(f"Crop must have 4 integers for {bvid}/{label}")
+
+    folder = Path(review_dir).resolve() / bvid
+    if preloaded_source is not None and preloaded_times is not None:
+        source = preloaded_source
+        times = preloaded_times
+    else:
+        row, source = _resolve_verified_source(round_id, bvid)
+        data = load_index(source, folder / "source_review", row["decoded_frames"], require_overview=False)
+        times = data["times"]
+
+    s_snap, e_snap = snap(times, float(start)), snap(times, float(end))
+    out = folder / label
+    if width is None and colors is None and fps is None and not no_sweet_spot:
+        audit = export_sweet_spot_cycle(
+            source, s_snap, e_snap, crop_ints, out,
+            native_timestamps=times, write_mp4_preview=False,
+            force_256_colors=True, min_width_floor=460, min_fps_floor=12,
+            sweet_low=4 * 1024 * 1024, sweet_target=int(4.85 * 1024 * 1024),
+            sweet_high=int(5.6 * 1024 * 1024), hard_max=int(6.2 * 1024 * 1024),
+            encoder="ffmpeg", bayer_scale=4,
+        )
+    else:
+        chosen_colors = colors or 256
+        audit = export_cycle(
+            source, s_snap, e_snap, crop_ints, out, gif_cadence="adaptive",
+            gif_width=width or 480, gif_colors=chosen_colors,
+            native_timestamps=times, write_mp4_preview=False,
+            gif_fps=fps or 15,
+            palette_thumb=160 if chosen_colors >= 256 else 96,
+            single_step_resize=True, encoder="ffmpeg", bayer_scale=4,
+        )
+    make_export_packets(out / "clip.gif", None, out / "visual_evidence",
+                        mp4_mode="none", gif_mode="endpoints")
+    result = dict(
+        bvid=bvid, label=label, start=s_snap, end=e_snap, crop=crop_ints,
+        frames=audit["gif"]["decoded_frames"], bytes=audit["gif"]["bytes"],
+        mib=round(audit["gif"]["bytes"] / 1048576, 2),
+        width=audit["gif"]["width"], height=audit["gif"]["height"],
+        colors=audit["gif"]["colors"], fps=audit["gif"]["requested_fps"],
+        gif=str(out / "clip.gif"),
+        probes=(audit.get("sweet_spot") or {}).get("probes_run"),
+    )
+    if with_radar:
+        try:
+            if str(BASE) not in sys.path:
+                sys.path.insert(0, str(BASE))
+            import kimidou_radar
+            ep = kimidou_radar.check_endpoints(
+                out / "visual_evidence" / "gif_001.jpg",
+                out_path=out / "endpoint_radar.json",
+            )
+            result["radar"] = ep.get("summary") if not ep.get("skipped") else {
+                "skipped": True, "reason": ep.get("reason")
+            }
+        except Exception as radar_err:
+            result["radar"] = {"error": repr(radar_err)}
+    return result
+
+
+def batch_focus_jobs(review_dir: Path, round_id: int, jobs: list[dict], *, workers: int = 2) -> dict:
+    """Build focus contact sheets concurrently for multiple clips in a round."""
+    review_root = Path(review_dir).resolve()
+    workers = max(1, min(4, int(workers)))
+    preloaded = {}
+    for job in jobs:
+        bvid = job["bvid"]
+        if bvid not in preloaded:
+            row, source = _resolve_verified_source(round_id, bvid)
+            data = load_index(source, review_root / bvid / "source_review", row["decoded_frames"], require_overview=False)
+            preloaded[bvid] = (source, data["times"])
+
+    def _run_one(job: dict) -> dict:
+        bvid = job["bvid"]
+        label = job.get("label", "a")
+        rate = float(job.get("rate", 10))
+        if not (0 < rate <= 60):
+            raise ValueError(f"Review rate must be in (0, 60] for {bvid}/{label}")
+        source, times = preloaded[bvid]
+        dest = review_root / bvid / "source_review"
+        pages, count = focus(source, dest, label, times, float(job["start"]), float(job["end"]), rate)
+        return dict(ok=True, bvid=bvid, label=label, pages=pages, images=count)
+
+    results = []
+    failed = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [(job, pool.submit(_run_one, job)) for job in jobs]
+        for job, fut in futs:
+            try:
+                results.append(fut.result())
+            except Exception as err:
+                failed += 1
+                results.append(dict(ok=False, bvid=job.get("bvid"), label=job.get("label", "a"), error=repr(err)))
+    return dict(round=round_id, workers=workers, total=len(jobs), ok=len(jobs) - failed, failed=failed, results=results)
+
+
+def batch_render_jobs(review_dir: Path, round_id: int, jobs: list[dict], *, workers: int = 2) -> dict:
+    """Render multiple GIF clips concurrently in a single process (GIL released in FFmpeg/PyAV/OpenCV)."""
+    review_root = Path(review_dir).resolve()
+    workers = max(1, min(4, int(workers)))
+    preloaded = {}
+    for job in jobs:
+        bvid = job["bvid"]
+        if bvid not in preloaded:
+            row, source = _resolve_verified_source(round_id, bvid)
+            data = load_index(source, review_root / bvid / "source_review", row["decoded_frames"], require_overview=False)
+            preloaded[bvid] = (source, data["times"])
+
+    def _run_one(job: dict) -> dict:
+        bvid = job["bvid"]
+        source, times = preloaded[bvid]
+        res = render_clip_job(
+            review_root, round_id, bvid,
+            job.get("label", "final_01"),
+            float(job["start"]), float(job["end"]), job["crop"],
+            width=job.get("width"), colors=job.get("colors"), fps=job.get("fps"),
+            no_sweet_spot=bool(job.get("no_sweet_spot", False)),
+            with_radar=bool(job.get("with_radar", False)),
+            preloaded_source=source, preloaded_times=times,
+        )
+        res["ok"] = True
+        return res
+
+    results = []
+    failed = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [(job, pool.submit(_run_one, job)) for job in jobs]
+        for job, fut in futs:
+            try:
+                results.append(fut.result())
+            except Exception as err:
+                failed += 1
+                results.append(dict(ok=False, bvid=job.get("bvid"), label=job.get("label", "final_01"), error=repr(err)))
+    return dict(round=round_id, workers=workers, total=len(jobs), ok=len(jobs) - failed, failed=failed, results=results)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("review_dir", type=Path)
@@ -307,44 +504,13 @@ def main():
         pages, count = focus(source, dest, args.label, times, args.start, args.end, args.rate)
         result = dict(pages=pages, images=count)
     else:
-        from render_cycle import export_cycle, export_sweet_spot_cycle
-        start, end = snap(times, args.start), snap(times, args.end)
-        out = folder / args.label
-        if args.width is None and args.colors is None and args.fps is None and not args.no_sweet_spot:
-            audit = export_sweet_spot_cycle(source, start, end, args.crop, out,
-                                            native_timestamps=times, write_mp4_preview=False,
-                                            force_256_colors=True, min_width_floor=460, min_fps_floor=12,
-                                            sweet_low=4 * 1024 * 1024, sweet_target=int(4.85 * 1024 * 1024),
-                                            sweet_high=int(5.6 * 1024 * 1024), hard_max=int(6.2 * 1024 * 1024),
-                                            encoder="ffmpeg", bayer_scale=4)
-        else:
-            chosen_colors = args.colors or 256
-            audit = export_cycle(source, start, end, args.crop, out, gif_cadence="adaptive",
-                                 gif_width=args.width or 480, gif_colors=chosen_colors,
-                                 native_timestamps=times, write_mp4_preview=False,
-                                 gif_fps=args.fps or 15,
-                                 palette_thumb=160 if chosen_colors >= 256 else 96,
-                                 single_step_resize=True, encoder="ffmpeg", bayer_scale=4)
-        make_export_packets(out / "clip.gif", None, out / "visual_evidence",
-                            mp4_mode="none", gif_mode="endpoints")
-        result = dict(start=start, end=end, crop=args.crop, frames=audit["gif"]["decoded_frames"],
-                      bytes=audit["gif"]["bytes"], mib=round(audit["gif"]["bytes"] / 1048576, 2),
-                      width=audit["gif"]["width"], colors=audit["gif"]["colors"],
-                      fps=audit["gif"]["requested_fps"], gif=str(out / "clip.gif"))
-        if args.with_radar:
-            try:
-                if str(BASE) not in sys.path:
-                    sys.path.insert(0, str(BASE))
-                import kimidou_radar
-                ep = kimidou_radar.check_endpoints(
-                    out / "visual_evidence" / "gif_001.jpg",
-                    out_path=out / "endpoint_radar.json",
-                )
-                result["radar"] = ep.get("summary") if not ep.get("skipped") else {
-                    "skipped": True, "reason": ep.get("reason")
-                }
-            except Exception as radar_err:
-                result["radar"] = {"error": repr(radar_err)}
+        result = render_clip_job(
+            args.review_dir.resolve(), args.round, args.bvid, args.label,
+            args.start, args.end, args.crop,
+            width=args.width, colors=args.colors, fps=args.fps,
+            no_sweet_spot=args.no_sweet_spot, with_radar=args.with_radar,
+            preloaded_source=source, preloaded_times=times,
+        )
     print(json.dumps(result, ensure_ascii=False))
 
 

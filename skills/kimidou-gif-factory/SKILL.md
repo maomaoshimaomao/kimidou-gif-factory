@@ -1,16 +1,17 @@
 ---
 name: kimidou-gif-factory
 description: >
-  End-to-end HD visual-comedy & animal-action GIF production pipeline (V1.0).
+  End-to-end HD visual-comedy & animal-action GIF production pipeline (V1.1).
   Use when a user wants to produce high-fun, crisp, watermark-free GIFs from
   publicly downloadable Bilibili videos or local MP4 files via visual review,
-  sweet-spot FFmpeg 256-color encoding, SHA-256 ledgering, and automatic cleanup.
+  sweet-spot FFmpeg 256-color encoding, parallel batch rendering, pipelined
+  acquisition, SHA-256 ledgering, and automatic cleanup.
   Stored inside this repository (opt-in; NOT installed into global auto-prefix).
 ---
 
-# Kimidou GIF Factory — Standard Operating Procedure (V1.0)
+# Kimidou GIF Factory — Standard Operating Procedure (V1.1)
 
-This skill is **agent-agnostic**: Claude Code, Codex, Cursor, Antigravity, Gemini CLI, or any multimodal coding agent with shell + image-reading tools can execute the exact same V1.0 pipeline.
+This skill is **agent-agnostic**: Claude Code, Codex, Cursor, Antigravity, Gemini CLI, or any multimodal coding agent with shell + image-reading tools can execute the exact same V1.1 pipeline.
 
 ## 0. Hard Principles (Non-Negotiable)
 
@@ -61,26 +62,38 @@ python -B kimidou_cli.py init-round <N> --count 35
 python -B kimidou_cli.py init-round <N> --uid <UID> --bvids BV1xxxx BV1yyyy
 ```
 
-### Step 2 — Acquire HD Sources + Prebuild Overviews (Single Decode Pass)
+### Step 2 — Acquire HD Sources + Prebuild Overviews (Pipelined Download + Multi-Thread Y-Plane Decode)
 ```bash
 python -B kimidou_cli.py acquire <N> --from-leads --target-count 24 --skip-unavailable
+# Optional tuning: --min-interval 4.0 --decode-workers 2
 # Add --with-radar if Gemini Overview Radar (JEV) is configured
 # Add --allow-any-author when sourcing from a custom public Bilibili creator
 ```
-- Built-in safeguards: `retries=15, fragment_retries=15`, 10s polite spacing, strict PTS monotonicity verification, single-pass overview contact-sheet prebuilding (`overview_01.jpg` + `timeline.json`).
+- Built-in safeguards: `retries=15, fragment_retries=15`, polite `--min-interval 4.0s` spacing measured from download completion (no dead wait after local CPU decode), strict PTS monotonicity verification, and asynchronous `--decode-workers 2` Y-plane overview prebuilding (`overview_01.jpg` + `timeline.json`).
+- **Multi-Round Pipelining (Zero Bubbles)**: When producing large batches (`>= 30` GIFs), kick off `acquire <N+1>` in the background while visually reviewing/rendering Round `<N>` so network IO and visual review overlap cleanly.
 - If a download hits repeated mcdn TCP resets and leaves a `.part` file in `work/v24/production_batch/resume_round<N>/raw/`, remove the `.part` file and skip that BV.
 
-### Step 3 — Visual Triage (Overview -> Focus -> Render)
+### Step 3 — Visual Triage (Overview -> Batch Focus -> Batch Render)
 1. **Inspect `overview_01.jpg`** for each downloaded BV in `work/v24/production_batch/resume<N>_review_root/<BVID>/source_review/`.
    - Fast-reject dark, blurry, captioned, static, or ordinary-wrestling clips immediately (do not waste time focusing them).
-2. **Focus only promising comedy/action clips** (generates `a_01.jpg`, `a_02.jpg`, ... with pixel coordinate rulers):
-   ```bash
-   python -B kimidou_cli.py review <N> <BVID> focus a <start_s> <end_s>
-   ```
+2. **Focus promising comedy/action clips** (generates `a_01.jpg`, `a_02.jpg`, ... with pixel coordinate rulers):
+   - Single clip:
+     ```bash
+     python -B kimidou_cli.py review <N> <BVID> focus a <start_s> <end_s>
+     ```
+   - **Recommended for batches (`>= 3` clips)** — zero cold-start overhead, concurrent workers:
+     ```bash
+     python -B kimidou_cli.py batch-focus <N> ./focus_jobs.json --workers 2
+     ```
 3. **Lock full-arc action window & zero-watermark crop** (`x0 y0 x1 y1` read directly from the focus ruler; capture the entire continuous `setup -> climax -> reaction/settle` beat — typically `2.5s–6.0s`, checking 2–3s after the first peak so you never truncate the payoff):
-   ```bash
-   python -B kimidou_cli.py review <N> <BVID> render final_01 <start_s> <end_s> <x0> <y0> <x1> <y1>
-   ```
+   - Single clip:
+     ```bash
+     python -B kimidou_cli.py review <N> <BVID> render final_01 <start_s> <end_s> <x0> <y0> <x1> <y1>
+     ```
+   - **Recommended for batches (`>= 3` clips)** — single-pass FFmpeg memory pipe + cached sweet-spot bytes + concurrent workers (`~8x` faster):
+     ```bash
+     python -B kimidou_cli.py batch-render <N> ./render_jobs.json --workers 3
+     ```
 4. **Visually inspect EVERY rendered GIF endpoint sheet**:
    - Open `resume<N>_review_root/<BVID>/final_01/visual_evidence/gif_001.jpg`.
    - Confirm: crisp edges, clean framing, zero watermark bleed, complete action arc, zero palette banding. If anything is off, adjust timestamps/crop and re-render before accepting.

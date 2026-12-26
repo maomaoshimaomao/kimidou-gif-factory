@@ -26,7 +26,30 @@ def frame_schedule(boundaries_us,max_fps=None):
     return indices,durations
 
 
-def adaptive_schedule(frames, boundaries_us, max_fps):
+def compute_adaptive_signatures(frames):
+    """Precompute 144x144 int16 RGB thumbnails once per clip (accepts PIL.Image or RGB ndarray)."""
+    import numpy as np
+    try:
+        import cv2
+    except Exception:
+        cv2 = None
+    sigs = []
+    for f in frames:
+        if isinstance(f, np.ndarray):
+            if cv2 is not None:
+                sigs.append(cv2.resize(f, (144, 144), interpolation=cv2.INTER_LINEAR).astype(np.int16))
+            else:
+                sigs.append(np.asarray(Image.fromarray(f).resize((144, 144), Image.Resampling.BILINEAR), dtype=np.int16))
+        else:
+            if cv2 is not None:
+                arr = np.asarray(f if f.mode == 'RGB' else f.convert('RGB'))
+                sigs.append(cv2.resize(arr, (144, 144), interpolation=cv2.INTER_LINEAR).astype(np.int16))
+            else:
+                sigs.append(np.asarray(f.convert('RGB').resize((144, 144), Image.Resampling.BILINEAR), dtype=np.int16))
+    return sigs
+
+
+def adaptive_schedule(frames, boundaries_us, max_fps, *, signatures=None):
     """Keep the ordinary cadence in motion, merge quiet frames and rescue brief salient peaks."""
     import numpy as np
 
@@ -35,8 +58,9 @@ def adaptive_schedule(frames, boundaries_us, max_fps):
         raise ValueError('Frame and time counts differ')
     if len(ordinary) < 3 or any(a >= b for a,b in zip(ordinary,ordinary[1:])):
         return ordinary, holds
-    signatures = [np.asarray(f.convert('RGB').resize((144,144),Image.Resampling.BILINEAR),
-                             dtype=np.int16) for f in frames]
+    if signatures is None:
+        signatures = [np.asarray(f.convert('RGB').resize((144,144),Image.Resampling.BILINEAR),
+                                 dtype=np.int16) for f in frames]
     ticks = [round(t / 10000) for t in boundaries_us]
     last = len(frames) - 1
     starts = [0, *(ms // 10 for ms in accumulate(holds))]
@@ -152,64 +176,83 @@ def _patch_gif_durations(gif_bytes,durations_ms):
 
 def _encode_ffmpeg_gif_bytes(resized,durations,colors,*,bayer_scale=4):
     ffmpeg=shutil.which('ffmpeg')
-    if not ffmpeg:
+    if not ffmpeg or not resized:
         return None
-    with tempfile.TemporaryDirectory() as td:
-        td_p=Path(td)
-        for i,im in enumerate(resized):
-            im.save(td_p/f'f{i:04d}.bmp',format='BMP')
-        pal_p=td_p/'pal.png'
-        out_p=td_p/'out.gif'
-        vf_pal=f'palettegen=max_colors={int(colors)}:stats_mode=diff'
-        vf_use=f'[0:v][1:v]paletteuse=dither=bayer:bayer_scale={int(bayer_scale)}:diff_mode=rectangle'
-        try:
-            subprocess.run([ffmpeg,'-y','-v','error','-framerate','15','-i',str(td_p/'f%04d.bmp'),
-                            '-vf',vf_pal,str(pal_p)],check=True)
-            subprocess.run([ffmpeg,'-y','-v','error','-framerate','15','-i',str(td_p/'f%04d.bmp'),
-                            '-i',str(pal_p),'-lavfi',vf_use,'-loop','0',str(out_p)],check=True)
-            return _patch_gif_durations(out_p.read_bytes(),durations)
-        except Exception:
-            return None
+    w,h=resized[0].size
+    raw_in=b''.join((im if im.mode=='RGB' else im.convert('RGB')).tobytes() for im in resized)
+    lavfi=(f'split[s0][s1];'
+           f'[s0]palettegen=max_colors={int(colors)}:stats_mode=diff[p];'
+           f'[s1][p]paletteuse=dither=bayer:bayer_scale={int(bayer_scale)}:diff_mode=rectangle')
+    try:
+        proc=subprocess.run(
+            [ffmpeg,'-v','error',
+             '-f','rawvideo','-pix_fmt','rgb24','-s',f'{w}x{h}','-framerate','15','-i','pipe:0',
+             '-lavfi',lavfi,'-loop','0','-f','gif','pipe:1'],
+            input=raw_in,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True)
+        return _patch_gif_durations(proc.stdout,durations)
+    except Exception:
+        return None
 
 
-def measure_profile_bytes(frames,boundaries,width,colors,fps,*,cadence='adaptive',palette_thumb=160,encoder='pillow',bayer_scale=4):
+def encode_selected_gif_bytes(resized,durations,colors,*,palette_thumb=160,encoder='pillow',bayer_scale=4):
+    """Encode already-selected, target-sized RGB PIL frames to GIF bytes in memory."""
     if encoder=='ffmpeg':
-        if cadence not in ('uniform','adaptive') or (cadence=='adaptive' and fps is None):
-            raise ValueError('Invalid GIF cadence profile')
-        indices,durations=(adaptive_schedule(frames,boundaries,fps) if cadence=='adaptive'
-                           else frame_schedule(boundaries,fps))
-        size=(min(width,frames[0].width),round(frames[0].height*min(width,frames[0].width)/frames[0].width))
-        resized=[frames[i].copy() if frames[i].size==size else frames[i].resize(size,Image.Resampling.LANCZOS) for i in indices]
         raw=_encode_ffmpeg_gif_bytes(resized,durations,colors,bayer_scale=bayer_scale)
         if raw is not None:
-            return dict(bytes=len(raw),width=size[0],height=size[1],colors=colors,fps=fps,frames_selected=len(indices),encoder='ffmpeg')
-    indices,durations,size,palette,quantized=_quantize_frames(
-        frames,boundaries,width,colors,fps,cadence=cadence,palette_thumb=palette_thumb)
+            return raw,'ffmpeg'
+    ts=max(64,int(palette_thumb))
+    thumbs=[]
+    for frame in resized:
+        thumb=frame.copy();thumb.thumbnail((ts,ts));thumbs.append(thumb)
+    palette_image=Image.new('RGB',(ts*8,ts*((len(thumbs)+7)//8)))
+    for i,thumb in enumerate(thumbs):palette_image.paste(thumb,(i%8*ts,i//8*ts))
+    palette=palette_image.quantize(colors=colors,method=Image.Quantize.MEDIANCUT)
+    quantized=[frame.quantize(palette=palette,dither=Image.Dither.NONE) for frame in resized]
     buf=io.BytesIO()
     quantized[0].save(buf,format='GIF',save_all=True,append_images=quantized[1:],duration=durations,
                       loop=0,disposal=1,optimize=True,palette=palette.getpalette())
-    return dict(bytes=buf.tell(),width=size[0],height=size[1],colors=colors,fps=fps,frames_selected=len(indices),encoder='pillow')
+    return buf.getvalue(),'pillow'
 
 
-def export_profile(frames,boundaries,path,width,colors,fps,*,cadence='uniform',palette_thumb=96,encoder='pillow',bayer_scale=4):
+def measure_profile_bytes(frames,boundaries,width,colors,fps,*,cadence='adaptive',palette_thumb=160,encoder='pillow',bayer_scale=4,precomputed_schedule=None,include_bytes=False):
+    if cadence not in ('uniform','adaptive') or (cadence=='adaptive' and fps is None):
+        raise ValueError('Invalid GIF cadence profile')
+    if precomputed_schedule is not None:
+        indices,durations=precomputed_schedule
+    else:
+        indices,durations=(adaptive_schedule(frames,boundaries,fps) if cadence=='adaptive'
+                           else frame_schedule(boundaries,fps))
+    size=(min(width,frames[0].width),round(frames[0].height*min(width,frames[0].width)/frames[0].width))
+    resized=[frames[i].copy() if frames[i].size==size else frames[i].resize(size,Image.Resampling.LANCZOS) for i in indices]
+    raw,used_encoder=encode_selected_gif_bytes(
+        resized,durations,colors,palette_thumb=palette_thumb,encoder=encoder,bayer_scale=bayer_scale)
+    res=dict(bytes=len(raw),width=size[0],height=size[1],colors=colors,fps=fps,frames_selected=len(indices),encoder=used_encoder)
+    if include_bytes:
+        res['raw_bytes']=raw
+        res['indices']=indices
+        res['durations']=durations
+    return res
+
+
+def export_profile(frames,boundaries,path,width,colors,fps,*,cadence='uniform',palette_thumb=96,encoder='pillow',bayer_scale=4,prebuilt=None):
     if path.exists():raise FileExistsError('Preserve previous export')
-    used_encoder='pillow'
-    if encoder=='ffmpeg':
+    if prebuilt is not None:
+        raw=prebuilt['raw_bytes']
+        used_encoder=prebuilt['encoder']
+        indices=prebuilt['indices']
+        durations=prebuilt['durations']
+        size=(prebuilt['width'],prebuilt['height'])
+        path.write_bytes(raw)
+    else:
         if cadence not in ('uniform','adaptive') or (cadence=='adaptive' and fps is None):
             raise ValueError('Invalid GIF cadence profile')
         indices,durations=(adaptive_schedule(frames,boundaries,fps) if cadence=='adaptive'
                            else frame_schedule(boundaries,fps))
         size=(min(width,frames[0].width),round(frames[0].height*min(width,frames[0].width)/frames[0].width))
         resized=[frames[i].copy() if frames[i].size==size else frames[i].resize(size,Image.Resampling.LANCZOS) for i in indices]
-        raw=_encode_ffmpeg_gif_bytes(resized,durations,colors,bayer_scale=bayer_scale)
-        if raw is not None:
-            path.write_bytes(raw)
-            used_encoder='ffmpeg'
-    if used_encoder=='pillow':
-        indices,durations,size,palette,quantized=_quantize_frames(
-            frames,boundaries,width,colors,fps,cadence=cadence,palette_thumb=palette_thumb)
-        quantized[0].save(path,save_all=True,append_images=quantized[1:],duration=durations,
-                          loop=0,disposal=1,optimize=True,palette=palette.getpalette())
+        raw,used_encoder=encode_selected_gif_bytes(
+            resized,durations,colors,palette_thumb=palette_thumb,encoder=encoder,bayer_scale=bayer_scale)
+        path.write_bytes(raw)
     with Image.open(path) as image:
         decoded=[f.convert('RGB').copy() for f in ImageSequence.Iterator(image)]
         actual_duration=sum(f.info['duration'] for f in ImageSequence.Iterator(image))

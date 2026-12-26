@@ -158,7 +158,7 @@ def cmd_status(_args) -> int:
     cookie_path = Path(os.environ.get("KIMIDOU_BILI_COOKIES") or (WORK_DIR / ".bili_cookies.txt"))
     usage = shutil.disk_usage(REPO_ROOT)
     summary = {
-        "version": "1.0",
+        "version": "1.1",
         "repo_root": str(REPO_ROOT),
         "gif_dir": str(gdir),
         "published_gifs": len(pub),
@@ -270,9 +270,44 @@ def cmd_acquire(args) -> int:
         cmd.append("--with-radar")
     if args.allow_any_author:
         cmd.append("--allow-any-author")
+    if args.min_interval is not None:
+        cmd.extend(["--min-interval", str(args.min_interval)])
+    if args.decode_workers is not None:
+        cmd.extend(["--decode-workers", str(args.decode_workers)])
     cmd.append(str(uid))
     cmd.extend(bvids)
     return _run_py(script, cmd)
+
+
+def _load_batch_jobs(spec_path: Path) -> list[dict]:
+    doc = _load_json(Path(spec_path).resolve(), None)
+    if isinstance(doc, dict) and isinstance(doc.get("jobs"), list):
+        return doc["jobs"]
+    if isinstance(doc, list):
+        return doc
+    raise SystemExit(f"Expected a JSON list or {{\"jobs\": [...]}} in {spec_path}")
+
+
+def cmd_batch_focus(args) -> int:
+    if str(BATCH_DIR) not in sys.path:
+        sys.path.insert(0, str(BATCH_DIR))
+    import source_review
+    rev_dir = Path(args.review_dir).resolve() if args.review_dir else (BATCH_DIR / f"resume{args.round_id}_review_root")
+    jobs = _load_batch_jobs(Path(args.spec_json))
+    report = source_review.batch_focus_jobs(rev_dir, args.round_id, jobs, workers=args.workers)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["failed"] == 0 else 1
+
+
+def cmd_batch_render(args) -> int:
+    if str(BATCH_DIR) not in sys.path:
+        sys.path.insert(0, str(BATCH_DIR))
+    import source_review
+    rev_dir = Path(args.review_dir).resolve() if args.review_dir else (BATCH_DIR / f"resume{args.round_id}_review_root")
+    jobs = _load_batch_jobs(Path(args.spec_json))
+    report = source_review.batch_render_jobs(rev_dir, args.round_id, jobs, workers=args.workers)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["failed"] == 0 else 1
 
 
 def cmd_review(args) -> int:
@@ -362,6 +397,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-skip-unavailable", dest="skip_unavailable", action="store_false")
     s.add_argument("--with-radar", action="store_true")
     s.add_argument("--allow-any-author", action="store_true")
+    s.add_argument("--min-interval", type=float, default=None, help="Polite spacing in seconds between downloads (default 4.0)")
+    s.add_argument("--decode-workers", type=int, default=None, help="Background CPU decode/overview workers (default 2)")
     s.add_argument("bvids", nargs="*")
     s.set_defaults(func=cmd_acquire)
 
@@ -372,6 +409,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--review-dir", default=None)
     s.add_argument("extra", nargs=argparse.REMAINDER)
     s.set_defaults(func=cmd_review)
+
+    s = sub.add_parser("batch-focus", help="Build focus contact sheets concurrently from a JSON job list.")
+    s.add_argument("round_id", type=int)
+    s.add_argument("spec_json", help="Path to JSON list (or {\"jobs\": [...]}) of {bvid, start, end, label?, rate?}")
+    s.add_argument("--workers", type=int, default=2)
+    s.add_argument("--review-dir", default=None)
+    s.set_defaults(func=cmd_batch_focus)
+
+    s = sub.add_parser("batch-render", help="Render GIF clips concurrently from a JSON job list (zero cold-start overhead).")
+    s.add_argument("round_id", type=int)
+    s.add_argument("spec_json", help="Path to JSON list (or {\"jobs\": [...]}) of {bvid, start, end, crop, label?, width?, fps?}")
+    s.add_argument("--workers", type=int, default=2)
+    s.add_argument("--review-dir", default=None)
+    s.set_defaults(func=cmd_batch_render)
 
     s = sub.add_parser("finalize", help="Publish completed round(s), clean intermediate caches, rebuild gallery, and verify SHA-256.")
     s.add_argument("round_ids", type=int, nargs="+")
