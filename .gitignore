@@ -1,6 +1,7 @@
 # === Local secrets & Bilibili login state (NEVER COMMIT) ===
 work/.bili_cookies.txt
 work/.bili_session.json
+*.session.json
 *.cookies
 *cookies*.txt
 *bili_qr*.png

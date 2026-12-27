@@ -574,9 +574,10 @@ def qr_login(qr_out: Path, cookie_out: Path, timeout: int = 175) -> int:
 
 
 def main():
+    default_cookie = Path(os.environ["KIMIDOU_BILI_COOKIES"]).resolve() if os.environ.get("KIMIDOU_BILI_COOKIES", "").strip() else DEFAULT_COOKIE_OUT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qr-out", type=Path, default=None)
-    parser.add_argument("--cookie-out", type=Path, default=DEFAULT_COOKIE_OUT)
+    parser.add_argument("--cookie-out", type=Path, default=default_cookie)
     parser.add_argument("--timeout", type=int, default=175)
     parser.add_argument("--check", action="store_true", help="Check session status without refreshing")
     parser.add_argument("--refresh", action="store_true", help="Check and auto-refresh cookie if needed")
@@ -590,6 +591,8 @@ def main():
             check_only=args.check and not (args.refresh or args.force_refresh),
         )
         print(json.dumps(res, ensure_ascii=False), flush=True)
+        if args.force_refresh:
+            sys.exit(0 if res.get("refreshed") else 2)
         sys.exit(0 if res.get("active") else 2)
 
     if args.qr_out is None:

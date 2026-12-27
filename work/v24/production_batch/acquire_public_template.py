@@ -262,9 +262,23 @@ def _finalize_downloaded(v, path, mode, output, overview_dest=None, *, stream_me
     print('COMPLETE ' + json.dumps(v, ensure_ascii=False), flush=True)
 
 
+def _cleanup_corrupt_raw(path: Path) -> None:
+    """Remove an unverified/corrupt downloaded raw file so overwrites=False never deadlocks retries."""
+    try:
+        resolved = Path(path).resolve()
+        if resolved.parent == RAW.resolve() and resolved.suffix.lower() == '.mp4' and resolved.is_file():
+            resolved.unlink()
+    except OSError:
+        pass
+
+
 def acquire(v, output, overview_dest=None):
     path, mode = download_raw(v)
-    _finalize_downloaded(v, path, mode, output, overview_dest=overview_dest)
+    try:
+        _finalize_downloaded(v, path, mode, output, overview_dest=overview_dest)
+    except Exception:
+        _cleanup_corrupt_raw(path)
+        raise
 
 
 def checkpoint(output):
@@ -333,6 +347,8 @@ def main(argv=None):
     PAGES.mkdir(exist_ok=True)
     output = json.loads(CATALOG.read_text(encoding='utf-8-sig')) if CATALOG.exists() else dict(
         schema='bilibili_verified_catalog_v1', date_timezone='Asia/Shanghai', videos=[], attempts=[])
+    if args.allow_any_author:
+        output['allow_any_author'] = True
     cat_path = BATCH_DIR / 'catalog.json'
     known = {v['bvid'] for v in json.loads(cat_path.read_text(encoding='utf-8-sig'))['videos']} if cat_path.is_file() else set()
     known.update(v['bvid'] for v in output['videos'])
@@ -350,7 +366,11 @@ def main(argv=None):
     target_announced = False
 
     def _decode_job(v, path, overview_dest):
-        meta = visual_stream(path, v['duration'], overview_dest=overview_dest)
+        try:
+            meta = visual_stream(path, v['duration'], overview_dest=overview_dest)
+        except Exception:
+            _cleanup_corrupt_raw(path)
+            raise
         radar_err = None
         if args.with_radar and overview_dest is not None:
             try:
@@ -417,6 +437,8 @@ def main(argv=None):
                     prev_page = BATCH_DIR / f'{video_id}.resume_public.html'
                     p = prev_page if prev_page.is_file() else fetch_page(video_id)
                     v = verify_page(p, video_id, uid)
+                    if args.allow_any_author:
+                        v['allow_any_author'] = True
                     overview_dest = None
                     if review_dirs:
                         slot = submitted_count % len(review_dirs)
@@ -457,7 +479,22 @@ def main(argv=None):
             _drain(wait_all=True)
             if args.target_count > 0 and not target_announced and len(output['videos']) >= args.target_count:
                 print(f'TARGET_REACHED {len(output["videos"])}/{args.target_count}', flush=True)
-        except Exception:
+        except BaseException:
+            # Flush any already-completed decode jobs into the ledger before cancelling pending ones.
+            for fut in [f for f in list(in_flight) if f.done()]:
+                video_id, v, path, mode, attempt, overview_dest = in_flight.pop(fut)
+                if fut.cancelled():
+                    continue
+                try:
+                    meta, radar_err = fut.result()
+                except Exception:
+                    continue
+                _finalize_downloaded(v, path, mode, output, overview_dest=overview_dest, stream_meta=meta)
+                attempt.update(status='complete')
+                output['attempts'].append(attempt)
+                checkpoint(output)
+                if radar_err is not None:
+                    print('OVERVIEW_RADAR_ERROR ' + video_id + ' ' + radar_err, flush=True)
             for fut in list(in_flight):
                 fut.cancel()
             raise

@@ -4,6 +4,7 @@ Run only after acquisition, visual reviews and publication have concluded.
 Use --apply after reviewing the default dry-run totals.
 """
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 import argparse
@@ -11,7 +12,7 @@ import json
 import re
 
 from apply_length_revision import BASE, FINAL, digest, read, save
-from publish_batch import checked_hash, overlap
+from publish_batch import checked_hash, overlap, production_lock
 
 MEDIA = {".gif", ".mp4", ".webm", ".mkv", ".avi", ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".pyc"}
 
@@ -62,6 +63,15 @@ def inventory(round_ids=None, *, reuse_verified=False):
         data = read(f)
         reviewed = data.get("videos", {})
         ids = set(reviewed) if isinstance(reviewed, dict) else {v["bvid"] for v in reviewed}
+        if not ids:
+            m_round = re.fullmatch(r"resume(\d+)_review_(?:a|b|root)", f.parent.name)
+            owning_vc = (BASE / f"resume_round{m_round.group(1)}" / "verified_catalog.json") if m_round else None
+            if owning_vc is None or not owning_vc.is_file():
+                raise ValueError(f"Empty/active review found: {f}")
+            owning_data = read(owning_vc)
+            owning_ids = {v["bvid"] for v in owning_data.get("videos", [])}
+            if not owning_data.get("acquisition_completed_utc") or not owning_ids or not owning_ids <= seen:
+                raise ValueError(f"Empty/active review found: {f}")
         if not ids <= seen:
             raise ValueError(f"Active/unpublished review found: {f}")
         complete_reviews.add(f.parent)
@@ -71,7 +81,7 @@ def inventory(round_ids=None, *, reuse_verified=False):
             retain_bv.add(bv)
             if any(r["bvid"] == bv and overlap(r, c) for r in published + held):
                 consumed.add(src)
-            elif not (c.get("source_limited") and f.parent.name != "root"):
+            elif not (c.get("source_limited") and f.parent.name in {"a", "b"}):
                 required_stage.add(src)
     # These are completed re-edit work areas; never touch their separate rollback journals.
     for f in BASE.glob("continuity_review_*/revisions.json"):
@@ -138,33 +148,35 @@ def inventory(round_ids=None, *, reuse_verified=False):
     return list(plan.values()), catalog, coverage, published, round_catalogs
 
 
-def main(apply=False, round_ids=None, *, reuse_verified=False):
-    plan, catalog, coverage, published, rounds = inventory(round_ids, reuse_verified=reuse_verified)
-    totals = Counter(r["kind"] for r in plan)
-    summary = dict(files=len(plan), bytes=sum(r["bytes"] for r in plan), by_kind=dict(totals))
-    print(json.dumps(summary, ensure_ascii=False))
-    if not apply or not plan:
-        return
-    # Record the precise approved target list before any deletion.
-    journal = BASE / "completed_cleanup"
-    journal.mkdir(exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    receipt = journal / (stamp + ".json")
-    save(receipt, dict(status="planned", summary=summary, targets=plan))
-    deleted, failures = [], []
-    for r in plan:
-        p = Path(r["path"])
-        try:
-            safe = under(p, BASE)
-            if safe != p or p.stat().st_size != r["bytes"]:
-                raise ValueError("File changed since inventory")
-            p.unlink()
-            deleted.append(r)
-        except (OSError, ValueError) as error:
-            failures.append(dict(r, error=str(error)))
-    # Checkpoint the actual unlink outcomes before updating auxiliary manifests.
-    save(receipt, dict(status="deletion_finished", summary=summary, deleted=deleted, failures=failures))
-    return finalize_metadata(receipt, summary, deleted, failures, catalog, coverage, published, rounds)
+def main(apply=False, round_ids=None, *, reuse_verified=False, _lock_held=False):
+    lock_ctx = nullcontext() if (_lock_held or not apply) else production_lock(BASE)
+    with lock_ctx:
+        plan, catalog, coverage, published, rounds = inventory(round_ids, reuse_verified=reuse_verified)
+        totals = Counter(r["kind"] for r in plan)
+        summary = dict(files=len(plan), bytes=sum(r["bytes"] for r in plan), by_kind=dict(totals))
+        print(json.dumps(summary, ensure_ascii=False))
+        if not apply or not plan:
+            return
+        # Record the precise approved target list before any deletion.
+        journal = BASE / "completed_cleanup"
+        journal.mkdir(exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        receipt = journal / (stamp + ".json")
+        save(receipt, dict(status="planned", summary=summary, targets=plan))
+        deleted, failures = [], []
+        for r in plan:
+            p = Path(r["path"])
+            try:
+                safe = under(p, BASE)
+                if safe != p or p.stat().st_size != r["bytes"]:
+                    raise ValueError("File changed since inventory")
+                p.unlink()
+                deleted.append(r)
+            except (OSError, ValueError) as error:
+                failures.append(dict(r, error=str(error)))
+        # Checkpoint the actual unlink outcomes before updating auxiliary manifests.
+        save(receipt, dict(status="deletion_finished", summary=summary, deleted=deleted, failures=failures))
+        return finalize_metadata(receipt, summary, deleted, failures, catalog, coverage, published, rounds)
 
 
 def finalize_metadata(receipt, summary, deleted, failures, catalog, coverage, published, rounds, *, recovered=False):
@@ -223,33 +235,35 @@ def finalize_metadata(receipt, summary, deleted, failures, catalog, coverage, pu
     return actual
 
 
-def recover_receipt(receipt, round_ids=None):
+def recover_receipt(receipt, round_ids=None, *, _lock_held=False):
     """Reconcile already-unlinked planned targets without deleting any more files."""
-    receipt = Path(receipt).resolve(strict=True)
-    if receipt.parent != (BASE/"completed_cleanup").resolve() or receipt.suffix != ".json":
-        raise ValueError("Receipt is outside the cleanup journal")
-    data = read(receipt)
-    if data["status"] == "planned":
-        deleted, failures = data["targets"], []
-    elif data["status"] == "deletion_finished":
-        deleted, failures = data["deleted"], data["failures"]
-    else:
-        raise ValueError("Receipt does not need recovery")
-    for item in deleted:
-        path = Path(item["path"])
-        if BASE not in path.resolve().parents or path.exists() or path.is_symlink():
-            raise ValueError(f"Cannot verify past deletion: {path}")
-        if item["kind"] not in {"finished_review_derivative", "published_or_superseded_stage",
-                                 "reviewed_no_published_clip_raw", "failed_partial_download"}:
-            raise ValueError(f"Unexpected cleanup target type: {item}")
-    _, catalog, coverage, published, rounds = inventory(round_ids)
-    # A previous target must not have become a selected source since the plan.
-    held_path = BASE/"quality_hold.json"
-    held = read(held_path) if held_path.exists() else []
-    retained = {row["bvid"] for row in published + held}
-    if any(x["kind"] == "reviewed_no_published_clip_raw" and x["bvid"] in retained for x in deleted):
-        raise ValueError("A previously planned raw source is now needed")
-    finalize_metadata(receipt, data["summary"], deleted, failures, catalog, coverage, published, rounds, recovered=True)
+    lock_ctx = nullcontext() if _lock_held else production_lock(BASE)
+    with lock_ctx:
+        receipt = Path(receipt).resolve(strict=True)
+        if receipt.parent != (BASE/"completed_cleanup").resolve() or receipt.suffix != ".json":
+            raise ValueError("Receipt is outside the cleanup journal")
+        data = read(receipt)
+        if data["status"] == "planned":
+            deleted, failures = data["targets"], []
+        elif data["status"] == "deletion_finished":
+            deleted, failures = data["deleted"], data["failures"]
+        else:
+            raise ValueError("Receipt does not need recovery")
+        for item in deleted:
+            path = Path(item["path"])
+            if BASE not in path.resolve().parents or path.exists() or path.is_symlink():
+                raise ValueError(f"Cannot verify past deletion: {path}")
+            if item["kind"] not in {"finished_review_derivative", "published_or_superseded_stage",
+                                     "reviewed_no_published_clip_raw", "failed_partial_download"}:
+                raise ValueError(f"Unexpected cleanup target type: {item}")
+        _, catalog, coverage, published, rounds = inventory(round_ids)
+        # A previous target must not have become a selected source since the plan.
+        held_path = BASE/"quality_hold.json"
+        held = read(held_path) if held_path.exists() else []
+        retained = {row["bvid"] for row in published + held}
+        if any(x["kind"] == "reviewed_no_published_clip_raw" and x["bvid"] in retained for x in deleted):
+            raise ValueError("A previously planned raw source is now needed")
+        finalize_metadata(receipt, data["summary"], deleted, failures, catalog, coverage, published, rounds, recovered=True)
 
 
 if __name__ == "__main__":

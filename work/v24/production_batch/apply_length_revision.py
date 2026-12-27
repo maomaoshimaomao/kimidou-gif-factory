@@ -8,7 +8,19 @@ import shutil
 from PIL import Image
 
 BASE = Path(__file__).resolve().parent
-FINAL = Path(os.environ["KIMIDOU_GIF_DIR"]).resolve() if "KIMIDOU_GIF_DIR" in os.environ else BASE.parents[2] / "GIF精选_青椒基米斗_老吴TV"
+
+
+def _resolve_final_dir() -> Path:
+    env = os.environ.get("KIMIDOU_GIF_DIR", "").strip()
+    if env:
+        return Path(env).resolve()
+    legacy = BASE.parents[2] / "GIF精选_青椒基米斗_老吴TV"
+    if legacy.is_dir():
+        return legacy.resolve()
+    return (BASE.parents[2] / "output_gifs").resolve()
+
+
+FINAL = _resolve_final_dir()
 
 
 def read(path):

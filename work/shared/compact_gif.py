@@ -27,25 +27,15 @@ def frame_schedule(boundaries_us,max_fps=None):
 
 
 def compute_adaptive_signatures(frames):
-    """Precompute 144x144 int16 RGB thumbnails once per clip (accepts PIL.Image or RGB ndarray)."""
+    """Precompute 144x144 int16 RGB tent-filtered thumbnails once per clip (bit-exact with PIL BILINEAR)."""
     import numpy as np
-    try:
-        import cv2
-    except Exception:
-        cv2 = None
     sigs = []
     for f in frames:
         if isinstance(f, np.ndarray):
-            if cv2 is not None:
-                sigs.append(cv2.resize(f, (144, 144), interpolation=cv2.INTER_LINEAR).astype(np.int16))
-            else:
-                sigs.append(np.asarray(Image.fromarray(f).resize((144, 144), Image.Resampling.BILINEAR), dtype=np.int16))
+            im = Image.fromarray(f)
         else:
-            if cv2 is not None:
-                arr = np.asarray(f if f.mode == 'RGB' else f.convert('RGB'))
-                sigs.append(cv2.resize(arr, (144, 144), interpolation=cv2.INTER_LINEAR).astype(np.int16))
-            else:
-                sigs.append(np.asarray(f.convert('RGB').resize((144, 144), Image.Resampling.BILINEAR), dtype=np.int16))
+            im = f if f.mode == 'RGB' else f.convert('RGB')
+        sigs.append(np.asarray(im.resize((144, 144), Image.Resampling.BILINEAR), dtype=np.int16))
     return sigs
 
 
@@ -59,8 +49,7 @@ def adaptive_schedule(frames, boundaries_us, max_fps, *, signatures=None):
     if len(ordinary) < 3 or any(a >= b for a,b in zip(ordinary,ordinary[1:])):
         return ordinary, holds
     if signatures is None:
-        signatures = [np.asarray(f.convert('RGB').resize((144,144),Image.Resampling.BILINEAR),
-                                 dtype=np.int16) for f in frames]
+        signatures = compute_adaptive_signatures(frames)
     ticks = [round(t / 10000) for t in boundaries_us]
     last = len(frames) - 1
     starts = [0, *(ms // 10 for ms in accumulate(holds))]
@@ -87,6 +76,21 @@ def adaptive_schedule(frames, boundaries_us, max_fps, *, signatures=None):
         before, after = adjacent_local[i-1:i+1]
         if min(before, after) >= 28.0 and quiet(i-1, i+1):
             bursts.append((min(before, after), i))
+    def _thin(tl, prot):
+        ordered = sorted(tl)
+        kept_t = [0]
+        for pos, t in enumerate(ordered[1:], 1):
+            # Compare against both the last retained pose and the following pose;
+            # in particular, do not eat the quiet frame immediately before motion.
+            next_t = ordered[pos+1] if pos+1 < len(ordered) else ordered[-1]
+            if (t not in prot and next_t - kept_t[-1] <= 19
+                    and quiet(tl[kept_t[-1]], tl[t]) and quiet(tl[t], tl[next_t])):
+                continue
+            kept_t.append(t)
+        return kept_t
+
+    base_timeline = dict(timeline)
+    base_protected = set(protected)
     for _, i in sorted(bursts, reverse=True)[:max(1, round(boundaries_us[-1] / 500000))]:
         start, stop = ticks[i:i+2]
         if start in protected or stop >= starts[-2] or any(start < t < stop for t in timeline):
@@ -98,16 +102,11 @@ def adaptive_schedule(frames, boundaries_us, max_fps, *, signatures=None):
         timeline.setdefault(stop, i+1)
         protected.update((start, stop))
 
-    ordered = sorted(timeline)
-    kept = [0]
-    for pos, t in enumerate(ordered[1:], 1):
-        # Compare against both the last retained pose and the following pose;
-        # in particular, do not eat the quiet frame immediately before motion.
-        next_t = ordered[pos+1] if pos+1 < len(ordered) else ordered[-1]
-        if (t not in protected and next_t - kept[-1] <= 19
-                and quiet(timeline[kept[-1]], timeline[t]) and quiet(timeline[t], timeline[next_t])):
-            continue
-        kept.append(t)
+    kept = _thin(timeline, protected)
+    if max_fps is not None and total > 0 and (len(kept) / (total / 100.0)) > float(max_fps) + 0.4:
+        # Burst rescue must never push effective average FPS over the anti-stutter ceiling.
+        kept = _thin(base_timeline, base_protected)
+        timeline = base_timeline
     duration_ms = [(b-a) * 10 for a,b in zip(kept, kept[1:] + [total])]
     indices = [timeline[t] for t in kept]
     if any(a >= b for a,b in zip(indices,indices[1:])):
@@ -135,49 +134,64 @@ def _quantize_frames(frames,boundaries,width,colors,fps,*,cadence='uniform',pale
 
 def _patch_gif_durations(gif_bytes,durations_ms):
     b=bytearray(gif_bytes)
-    if b[:6] not in (b'GIF87a',b'GIF89a'):
+    n=len(b)
+    if n<13 or b[:6] not in (b'GIF87a',b'GIF89a'):
         raise ValueError('Not a valid GIF header')
     pos=6;packed=b[pos+4];pos+=7
     if packed&0x80:
         pos+=3*(1<<((packed&0x07)+1))
     gce_offsets=[]
-    n=len(b)
     while pos<n:
         blk=b[pos]
         if blk==0x3B:
             break
         if blk==0x21:
+            if pos+2>=n:
+                raise ValueError('Truncated GIF extension block')
             label=b[pos+1];pos+=2
             if label==0xF9:
-                if b[pos]!=4:
+                if pos+5>=n or b[pos]!=4:
                     raise ValueError('Unexpected GIF GCE block size')
                 gce_offsets.append(pos+2)
                 pos+=6
             else:
-                while b[pos]!=0:
+                while pos<n and b[pos]!=0:
                     pos+=1+b[pos]
+                if pos>=n:
+                    raise ValueError('Truncated GIF extension sub-block')
                 pos+=1
         elif blk==0x2C:
+            if pos+10>=n:
+                raise ValueError('Truncated GIF image descriptor')
             ipacked=b[pos+9];pos+=10
             if ipacked&0x80:
                 pos+=3*(1<<((ipacked&0x07)+1))
+            if pos>=n:
+                raise ValueError('Truncated GIF image data')
             pos+=1
-            while b[pos]!=0:
+            while pos<n and b[pos]!=0:
                 pos+=1+b[pos]
+            if pos>=n:
+                raise ValueError('Truncated GIF image sub-block')
             pos+=1
         else:
             raise ValueError(f'Unexpected GIF block 0x{blk:02x} at {pos}')
     if len(gce_offsets)!=len(durations_ms):
         raise ValueError(f'FFmpeg GIF frame count {len(gce_offsets)} != expected {len(durations_ms)}')
     for off,d_ms in zip(gce_offsets,durations_ms):
-        struct.pack_into('<H',b,off,max(1,round(d_ms/10)))
+        cs=max(1,round(d_ms/10))
+        if d_ms<=0 or cs>65535:
+            raise ValueError(f'GIF frame duration out of range: {d_ms}ms')
+        struct.pack_into('<H',b,off,cs)
     return bytes(b)
 
 
 def _encode_ffmpeg_gif_bytes(resized,durations,colors,*,bayer_scale=4):
     ffmpeg=shutil.which('ffmpeg')
-    if not ffmpeg or not resized:
-        return None
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg binary not found on PATH (requested encoder='ffmpeg')")
+    if not resized:
+        raise ValueError('Cannot encode empty frame sequence')
     w,h=resized[0].size
     raw_in=b''.join((im if im.mode=='RGB' else im.convert('RGB')).tobytes() for im in resized)
     lavfi=(f'split[s0][s1];'
@@ -189,17 +203,19 @@ def _encode_ffmpeg_gif_bytes(resized,durations,colors,*,bayer_scale=4):
              '-f','rawvideo','-pix_fmt','rgb24','-s',f'{w}x{h}','-framerate','15','-i','pipe:0',
              '-lavfi',lavfi,'-loop','0','-f','gif','pipe:1'],
             input=raw_in,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True)
-        return _patch_gif_durations(proc.stdout,durations)
-    except Exception:
-        return None
+    except subprocess.CalledProcessError as exc:
+        err=(exc.stderr or b'').decode('utf-8',errors='replace').strip()
+        raise RuntimeError(f'ffmpeg GIF encode failed (rc={exc.returncode}): {err}') from exc
+    return _patch_gif_durations(proc.stdout,durations)
 
 
 def encode_selected_gif_bytes(resized,durations,colors,*,palette_thumb=160,encoder='pillow',bayer_scale=4):
     """Encode already-selected, target-sized RGB PIL frames to GIF bytes in memory."""
     if encoder=='ffmpeg':
         raw=_encode_ffmpeg_gif_bytes(resized,durations,colors,bayer_scale=bayer_scale)
-        if raw is not None:
-            return raw,'ffmpeg'
+        return raw,'ffmpeg'
+    if encoder!='pillow':
+        raise ValueError(f'Unsupported GIF encoder: {encoder}')
     ts=max(64,int(palette_thumb))
     thumbs=[]
     for frame in resized:

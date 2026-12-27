@@ -15,8 +15,11 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 import webbrowser
 
@@ -117,20 +120,45 @@ def resolve_gif_dir(explicit: str | Path | None = None) -> Path:
     return (REPO_ROOT / "output_gifs").resolve()
 
 
-def _load_json(path: Path, default):
+def _load_json(path: Path, default, *, strict: bool = False):
     if not path.is_file():
         return default
-    try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
-    except Exception:
-        return default
+    last_err = None
+    for attempt in range(4):
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.05 * (attempt + 1))
+        except Exception as exc:
+            if strict:
+                raise
+            return default
+    if strict and last_err is not None:
+        raise last_err
+    return default
 
 
 def _save_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        for attempt in range(6):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def safe_gif_path(gif_dir: Path, filename: str) -> Path:
@@ -208,21 +236,37 @@ def copy_gif_file_to_clipboard(path: Path) -> tuple[bool, str]:
     """Place the actual GIF file onto the OS clipboard (Windows Ctrl+V directly into WeChat/QQ/etc.)."""
     sys_name = platform.system().lower()
     if sys_name == "windows":
-        escaped = str(path).replace("'", "''")
-        ps_cmd = f"Set-Clipboard -Path '{escaped}'"
+        env = dict(os.environ)
+        env["KIMIDOU_CLIP_PATH"] = str(path)
+        ps_cmd = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$c = New-Object System.Collections.Specialized.StringCollection; "
+            "[void]$c.Add($env:KIMIDOU_CLIP_PATH); "
+            "[System.Windows.Forms.Clipboard]::SetFileDropList($c)"
+        )
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-STA", "-Command", ps_cmd],
             capture_output=True,
             text=True,
             timeout=10,
+            env=env,
         )
         if proc.returncode == 0:
             return True, "已复制GIF文件，去微信/QQ聊天框直接 Ctrl+V 发送"
-        return False, (proc.stderr or proc.stdout or "Set-Clipboard 失败").strip()
+        return False, (proc.stderr or proc.stdout or "SetFileDropList 失败").strip()
     if sys_name == "darwin":
-        escaped = str(path).replace('"', '\\"')
         proc = subprocess.run(
-            ["osascript", "-e", f'set the clipboard to (POSIX file "{escaped}")'],
+            [
+                "osascript",
+                "-e",
+                "on run argv",
+                "-e",
+                "set the clipboard to POSIX file (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                str(path),
+            ],
             capture_output=True,
             text=True,
             timeout=10,
@@ -704,10 +748,15 @@ function showToast(msg, isErr = false) {
   toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
 }
 
+const CSRF_TOKEN = "__KIMIDOU_CSRF_TOKEN__";
+
 async function apiPost(url, payload) {
   const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Kimidou-Token": CSRF_TOKEN,
+    },
     body: JSON.stringify(payload || {}),
   });
   return res.json();
@@ -1005,10 +1054,44 @@ def create_server(
     root_dir = Path(gif_dir).resolve()
     pub_path = Path(published_path).resolve()
     tags_path = Path(user_tags_path).resolve()
+    csrf_token = secrets.token_urlsafe(32)
+    tags_lock = threading.Lock()
+    action_lock = threading.Lock()
+    last_spawn_ts = [0.0]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             return
+
+        def _allowed_hosts(self) -> set[str]:
+            bound_port = self.server.server_address[1]
+            hosts = {f"127.0.0.1:{bound_port}", f"localhost:{bound_port}", f"[::1]:{bound_port}"}
+            if host:
+                hosts.add(f"{host}:{bound_port}")
+            return hosts
+
+        def _check_host(self) -> bool:
+            req_host = (self.headers.get("Host") or "").strip().lower()
+            return req_host in {h.lower() for h in self._allowed_hosts()}
+
+        def _check_post_security(self) -> tuple[bool, str]:
+            if not self._check_host():
+                return False, "Forbidden Host header"
+            sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site and sec_site not in ("same-origin", "none"):
+                return False, "Cross-site request blocked"
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin:
+                allowed_origins = {f"http://{h.lower()}" for h in self._allowed_hosts()}
+                if origin not in allowed_origins:
+                    return False, "Forbidden Origin header"
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return False, "Content-Type must be application/json"
+            token = (self.headers.get("X-Kimidou-Token") or "").strip()
+            if not token or not secrets.compare_digest(token, csrf_token):
+                return False, "Missing or invalid CSRF token"
+            return True, ""
 
         def _send_json(self, obj, status=HTTPStatus.OK):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1016,6 +1099,7 @@ def create_server(
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
 
@@ -1025,18 +1109,25 @@ def create_server(
             return json.loads(raw.decode("utf-8"))
 
         def do_GET(self):
+            if not self._check_host():
+                self.send_error(HTTPStatus.FORBIDDEN, "Forbidden Host")
+                return
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path in ("/", "/index.html"):
-                body = INDEX_HTML.encode("utf-8")
+                body = INDEX_HTML.replace("__KIMIDOU_CSRF_TOKEN__", csrf_token).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Frame-Options", "DENY")
                 self.end_headers()
                 self.wfile.write(body)
                 return
 
             if parsed.path == "/api/items":
-                self._send_json(load_library_items(root_dir, pub_path, tags_path))
+                with tags_lock:
+                    payload = load_library_items(root_dir, pub_path, tags_path)
+                self._send_json(payload)
                 return
 
             if parsed.path.startswith("/gif/"):
@@ -1051,6 +1142,7 @@ def create_server(
                 self.send_header("Content-Type", "image/gif")
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "public, max-age=3600")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 self.wfile.write(data)
                 return
@@ -1058,9 +1150,15 @@ def create_server(
             self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_POST(self):
+            ok_sec, err_msg = self._check_post_security()
+            if not ok_sec:
+                self._send_json({"ok": False, "message": err_msg}, HTTPStatus.FORBIDDEN)
+                return
             parsed = urllib.parse.urlsplit(self.path)
             try:
                 body = self._read_json()
+                if not isinstance(body, dict):
+                    raise ValueError("JSON object required")
             except Exception:
                 self._send_json({"ok": False, "message": "Invalid JSON"}, HTTPStatus.BAD_REQUEST)
                 return
@@ -1072,7 +1170,8 @@ def create_server(
                 except (ValueError, FileNotFoundError) as exc:
                     self._send_json({"ok": False, "message": str(exc)}, HTTPStatus.NOT_FOUND)
                     return
-                ok, msg = copy_gif_file_to_clipboard(p)
+                with action_lock:
+                    ok, msg = copy_gif_file_to_clipboard(p)
                 self._send_json({"ok": ok, "message": msg})
                 return
 
@@ -1083,12 +1182,24 @@ def create_server(
                 except (ValueError, FileNotFoundError) as exc:
                     self._send_json({"ok": False, "message": str(exc)}, HTTPStatus.NOT_FOUND)
                     return
-                ok, msg = reveal_in_file_manager(p)
+                with action_lock:
+                    now = time.monotonic()
+                    if now - last_spawn_ts[0] < 0.35:
+                        self._send_json({"ok": False, "message": "操作过快，请稍后再试"}, HTTPStatus.TOO_MANY_REQUESTS)
+                        return
+                    last_spawn_ts[0] = now
+                    ok, msg = reveal_in_file_manager(p)
                 self._send_json({"ok": ok, "message": msg})
                 return
 
             if parsed.path == "/api/open-dir":
-                ok, msg = open_folder(root_dir)
+                with action_lock:
+                    now = time.monotonic()
+                    if now - last_spawn_ts[0] < 0.35:
+                        self._send_json({"ok": False, "message": "操作过快，请稍后再试"}, HTTPStatus.TOO_MANY_REQUESTS)
+                        return
+                    last_spawn_ts[0] = now
+                    ok, msg = open_folder(root_dir)
                 self._send_json({"ok": ok, "message": msg})
                 return
 
@@ -1099,26 +1210,39 @@ def create_server(
                 except (ValueError, FileNotFoundError) as exc:
                     self._send_json({"ok": False, "message": str(exc)}, HTTPStatus.NOT_FOUND)
                     return
-                tags = _load_json(tags_path, {})
-                if not isinstance(tags, dict):
-                    tags = {}
-                rec = tags.get(fn) if isinstance(tags.get(fn), dict) else {}
-                if "category" in body:
-                    cat = str(body["category"])
-                    if cat not in CATEGORIES:
-                        self._send_json({"ok": False, "message": "Unsupported category"}, HTTPStatus.BAD_REQUEST)
+                if "category" in body and str(body["category"]) not in CATEGORIES:
+                    self._send_json({"ok": False, "message": "Unsupported category"}, HTTPStatus.BAD_REQUEST)
+                    return
+                with tags_lock:
+                    try:
+                        tags = _load_json(tags_path, {}, strict=True)
+                    except Exception:
+                        self._send_json(
+                            {"ok": False, "message": "标签文件读取失败，已拒绝覆写以保护现有标签"},
+                            HTTPStatus.INTERNAL_SERVER_ERROR,
+                        )
                         return
-                    rec["category"] = cat
-                if "favorite" in body:
-                    rec["favorite"] = bool(body["favorite"])
-                tags[fn] = rec
-                _save_json(tags_path, tags)
+                    if not isinstance(tags, dict):
+                        self._send_json(
+                            {"ok": False, "message": "标签文件格式异常，已拒绝覆写以保护现有标签"},
+                            HTTPStatus.INTERNAL_SERVER_ERROR,
+                        )
+                        return
+                    rec = dict(tags.get(fn)) if isinstance(tags.get(fn), dict) else {}
+                    if "category" in body:
+                        rec["category"] = str(body["category"])
+                    if "favorite" in body:
+                        rec["favorite"] = bool(body["favorite"])
+                    tags[fn] = rec
+                    _save_json(tags_path, tags)
                 self._send_json({"ok": True, "filename": fn, "meta": rec})
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
 
-    return ThreadingHTTPServer((host, port), Handler)
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.csrf_token = csrf_token
+    return srv
 
 
 def main(argv: list[str] | None = None) -> int:

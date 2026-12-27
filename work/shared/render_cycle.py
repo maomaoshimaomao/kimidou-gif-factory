@@ -75,11 +75,11 @@ def indexed_frames(source, times, start, end):
         stream.codec_context.thread_count = 2
         index = -1
         for index, frame in enumerate(container.decode(stream)):
-            if frame.pts is None:
-                raise ValueError('Actual native PTS required')
+            if frame.pts is None or frame.is_corrupt:
+                raise ValueError('Corrupt native frame or missing actual PTS')
             t = float(frame.pts * frame.time_base)
             if last_emitted is not None and index <= last_emitted:
-                if index >= first_emitted and (t != times[index] or frame.is_corrupt):
+                if index >= first_emitted and t != times[index]:
                     raise ValueError('Source changed since native frame indexing')
                 continue
             yield index, frame, t
@@ -185,7 +185,7 @@ def export_cycle(source,start,end,crop,directory,*,gif_cadence='uniform',gif_wid
         source_frames=rows,preview_file=str(path.resolve()) if write_mp4_preview else None,preview_size=list(images[0].size),gif=gif,
         content_speed=1,source_frames_interpolated=False,concatenated_segments=1,source_end_exclusive=True)
     (directory/'audit.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
-    print(directory.name,'native_frames',len(rows),'seconds',round(end-start,4),'GIF_bytes',gif['bytes'],flush=True)
+    print(directory.name,'native_frames',len(rows),'seconds',round(end-start,4),'GIF_bytes',gif['bytes'],file=sys.stderr,flush=True)
     return result
 
 
@@ -201,7 +201,7 @@ def _write_prebuilt_cycle(source,start,end,crop,directory,rows,size,boundaries,p
     if sweet_spot is not None:
         result['sweet_spot']=sweet_spot
     (directory/'audit.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
-    print(directory.name,'native_frames',len(rows),'seconds',round(end-start,4),'GIF_bytes',gif['bytes'],flush=True)
+    print(directory.name,'native_frames',len(rows),'seconds',round(end-start,4),'GIF_bytes',gif['bytes'],file=sys.stderr,flush=True)
     return result
 
 
@@ -216,8 +216,13 @@ def export_sweet_spot_cycle(source,start,end,crop,directory,*,native_timestamps=
     raw_w,raw_h=x2-x1,y2-y1
     crop_w=max(2,raw_w//2*2)
     area_w=int(math.sqrt(max_pixel_area*raw_w/raw_h))//2*2 if raw_h>0 else crop_w
-    eff_max_w=min(crop_w,max_width_cap,max(min(360,crop_w),area_w))
+    eff_max_w=min(crop_w,max_width_cap,max(2,area_w))
     eff_max_w=max(2,eff_max_w//2*2)
+    while eff_max_w>2 and raw_w>0:
+        th=max(2,int(round(raw_h*eff_max_w/raw_w))//2*2)
+        if eff_max_w*th<=max_pixel_area:
+            break
+        eff_max_w-=2
     eff_min_w=min(eff_max_w,max(2,int(min_width_floor)//2*2)) if min_width_floor else 0
     rows,rgb_frames,size=_decode_native_crops(source,start,end,crop,native_timestamps=native_timestamps)
     boundaries=[r['local_pts_us'] for r in rows]+[round((end-start)*1e6)]
@@ -259,13 +264,15 @@ def export_sweet_spot_cycle(source,start,end,crop,directory,*,native_timestamps=
                          encoder=encoder,probes_run=len(measure_cache))
             if not write_mp4_preview:
                 win=eval_profile(min(360,eff_max_w),c_colors,15,c_thumb)
+                ss_meta['encoder']=win['encoder']
                 ss_meta['probes_run']=len(measure_cache)
                 return _write_prebuilt_cycle(source,start,end,crop,directory,rows,size,boundaries,win,
                                              gif_colors=c_colors,gif_fps=15,bayer_scale=bayer_scale,sweet_spot=ss_meta)
-            result=export_cycle(source,start,end,crop,directory,gif_cadence='adaptive',gif_width=360,gif_colors=c_colors,
+            result=export_cycle(source,start,end,crop,directory,gif_cadence='adaptive',gif_width=min(360,eff_max_w),gif_colors=c_colors,
                                 native_timestamps=native_timestamps,write_mp4_preview=write_mp4_preview,
                                 gif_fps=15,palette_thumb=c_thumb,single_step_resize=True,
                                 encoder=encoder,bayer_scale=bayer_scale)
+            ss_meta['encoder']=result['gif']['encoder']
             result['sweet_spot']=ss_meta
             (directory/'audit.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
             return result
@@ -381,6 +388,7 @@ def export_sweet_spot_cycle(source,start,end,crop,directory,*,native_timestamps=
                  encoder=encoder,bayer_scale=bayer_scale,probes_run=len(measure_cache))
     if not write_mp4_preview:
         win=eval_profile(best_w,256,best_fps,160)
+        ss_meta['encoder']=win['encoder']
         ss_meta['probes_run']=len(measure_cache)
         return _write_prebuilt_cycle(source,start,end,crop,directory,rows,size,boundaries,win,
                                      gif_colors=256,gif_fps=best_fps,bayer_scale=bayer_scale,sweet_spot=ss_meta)
@@ -388,6 +396,7 @@ def export_sweet_spot_cycle(source,start,end,crop,directory,*,native_timestamps=
                         native_timestamps=native_timestamps,write_mp4_preview=write_mp4_preview,
                         gif_fps=best_fps,palette_thumb=160,single_step_resize=True,
                         encoder=encoder,bayer_scale=bayer_scale)
+    ss_meta['encoder']=result['gif']['encoder']
     result['sweet_spot']=ss_meta
     (directory/'audit.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')
     return result

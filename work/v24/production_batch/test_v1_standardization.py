@@ -205,11 +205,11 @@ class V1StandardizationTests(unittest.TestCase):
                 self.assertEqual(cats[g1.name], "跨物种")
                 self.assertEqual(cats[g2.name], "趣味打斗")
 
-                # Update favorite + category via POST /api/meta
+                # Update favorite + category via POST /api/meta (must include CSRF token)
                 req = Request(
                     f"http://127.0.0.1:{port}/api/meta",
                     data=_json.dumps({"filename": g1.name, "category": "炸毛威吓", "favorite": True}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-Kimidou-Token": srv.csrf_token},
                     method="POST",
                 )
                 with urlopen(req, timeout=5) as resp:

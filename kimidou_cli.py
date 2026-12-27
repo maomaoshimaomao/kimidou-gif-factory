@@ -28,6 +28,9 @@ def gif_dir() -> Path:
     env = os.environ.get("KIMIDOU_GIF_DIR", "").strip()
     if env:
         return Path(env).resolve()
+    legacy = REPO_ROOT / "GIF精选_青椒基米斗_老吴TV"
+    if legacy.is_dir():
+        return legacy.resolve()
     return (REPO_ROOT / "output_gifs").resolve()
 
 
@@ -107,11 +110,20 @@ def verify_library(
     disk_files = {p.name for p in target_dir.glob("*.gif")} if target_dir.is_dir() else set()
     listed_files = {r["filename"] for r in rows}
 
+    seen_names: set[str] = set()
+    duplicate_rows: list[str] = []
+    for r in rows:
+        fn = r["filename"]
+        if fn in seen_names:
+            duplicate_rows.append(fn)
+        seen_names.add(fn)
+
     missing = sorted(listed_files - disk_files)
     extra = sorted(disk_files - listed_files)
     bad_size = []
     bad_hash = []
     bad_caps = []
+    pending_journal = (pub_file.parent / ".pending_publication.json").exists()
     for row in rows:
         fn = row["filename"]
         p = target_dir / fn
@@ -136,7 +148,7 @@ def verify_library(
                         {"filename": fn, "width": w, "height": h, "pixels": w * h, "fps": round(fps, 2)}
                     )
 
-    ok = not (missing or extra or bad_size or bad_hash or bad_caps)
+    ok = not (missing or extra or duplicate_rows or pending_journal or bad_size or bad_hash or bad_caps)
     return {
         "ok": ok,
         "gif_dir": str(target_dir),
@@ -144,6 +156,8 @@ def verify_library(
         "disk_count": len(disk_files),
         "missing": missing,
         "extra": extra,
+        "duplicate_rows": duplicate_rows,
+        "pending_journal": pending_journal,
         "bad_size": bad_size,
         "bad_hash": bad_hash,
         "bad_caps": bad_caps,
@@ -158,7 +172,7 @@ def cmd_status(_args) -> int:
     cookie_path = Path(os.environ.get("KIMIDOU_BILI_COOKIES") or (WORK_DIR / ".bili_cookies.txt"))
     usage = shutil.disk_usage(REPO_ROOT)
     summary = {
-        "version": "1.1",
+        "version": "1.2",
         "repo_root": str(REPO_ROOT),
         "gif_dir": str(gdir),
         "published_gifs": len(pub),
@@ -327,7 +341,13 @@ def cmd_finalize(args) -> int:
     if rc != 0:
         return rc
     if not args.skip_verify:
-        report = verify_library(check_caps=args.check_caps)
+        round_bvids = None
+        if args.check_caps and not getattr(args, "check_all_caps", False):
+            round_bvids = set()
+            for r in args.round_ids:
+                vc = _load_json(BATCH_DIR / f"resume_round{r}" / "verified_catalog.json", {"videos": []})
+                round_bvids.update(v["bvid"] for v in vc.get("videos", []) if v.get("bvid"))
+        report = verify_library(check_caps=args.check_caps, round_bvids=round_bvids)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         if not report["ok"]:
             return 1
@@ -364,7 +384,7 @@ def cmd_local_prepare(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="kimidou_cli.py",
-        description="Kimidou GIF Factory V1.0 — Unified CLI for HD comedy/action GIF production.",
+        description="Kimidou GIF Factory V1.2 — Unified CLI for HD comedy/action GIF production.",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -376,8 +396,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_init_workspace)
 
     s = sub.add_parser("login", help="Manage Bilibili QR login / cookie refresh (forwards args to bili_qr_login.py).")
-    s.add_argument("extra", nargs=argparse.REMAINDER)
-    s.set_defaults(func=cmd_login)
+    s.set_defaults(func=cmd_login, _passthrough=True)
 
     s = sub.add_parser("init-round", help="Stage selected_leads.json and review_root for round N.")
     s.add_argument("round_id", type=int)
@@ -407,8 +426,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("bvid")
     s.add_argument("action", choices=("overview", "focus", "render", "record"))
     s.add_argument("--review-dir", default=None)
-    s.add_argument("extra", nargs=argparse.REMAINDER)
-    s.set_defaults(func=cmd_review)
+    s.set_defaults(func=cmd_review, _passthrough=True)
 
     s = sub.add_parser("batch-focus", help="Build focus contact sheets concurrently from a JSON job list.")
     s.add_argument("round_id", type=int)
@@ -428,7 +446,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("round_ids", type=int, nargs="+")
     s.add_argument("--cleanup", action="store_true")
     s.add_argument("--gallery", action="store_true")
-    s.add_argument("--check-caps", action="store_true")
+    s.add_argument("--check-caps", action="store_true", help="Check anti-stutter caps on the finalized round(s)")
+    s.add_argument("--check-all-caps", action="store_true", help="With --check-caps, audit the entire GIF library instead of only finalized round(s)")
     s.add_argument("--skip-verify", action="store_true")
     s.set_defaults(func=cmd_finalize)
 
@@ -449,14 +468,35 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("video")
     s.add_argument("run_dir")
     s.add_argument("--with-sam", action="store_true")
-    s.add_argument("extra", nargs=argparse.REMAINDER)
-    s.set_defaults(func=cmd_local_prepare)
+    s.set_defaults(func=cmd_local_prepare, _passthrough=True)
 
     return p
 
 
+def parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    if raw and raw[0] == "login":
+        extra = raw[1:]
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        return argparse.Namespace(command="login", func=cmd_login, extra=extra)
+    if raw and raw[0] in ("review", "local-prepare"):
+        args, unknown = parser.parse_known_args(raw)
+        if unknown and unknown[0] == "--":
+            unknown = unknown[1:]
+        args.extra = unknown
+        return args
+    if raw and raw[0] == "acquire":
+        sub_action = next(a for a in parser._subparsers._actions if isinstance(a, argparse._SubParsersAction))
+        args = sub_action.choices["acquire"].parse_intermixed_args(raw[1:])
+        args.command = "acquire"
+        return args
+    return parser.parse_args(raw)
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = parse_cli_args(argv)
     return int(args.func(args))
 
 

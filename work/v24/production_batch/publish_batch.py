@@ -16,7 +16,55 @@ from PIL import Image
 
 BASE = Path(__file__).resolve().parent
 ROOT = BASE.parents[2]
-FINAL = Path(os.environ["KIMIDOU_GIF_DIR"]).resolve() if "KIMIDOU_GIF_DIR" in os.environ else ROOT / "GIF精选_青椒基米斗_老吴TV"
+DEFAULT_ALLOWED_UIDS = frozenset({1249005795, 21084648})
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_UNSAFE_FILENAME_RE = re.compile(r"""[<>:"/\\|?*\[\]'\u2018\u2019\u201a\u201b\u201c\u201d`$;!\x00-\x1f\x7f]+""")
+
+
+def resolve_final_dir(repo_root: Path = ROOT) -> Path:
+    env = os.environ.get("KIMIDOU_GIF_DIR", "").strip()
+    if env:
+        return Path(env).resolve()
+    legacy = repo_root / "GIF精选_青椒基米斗_老吴TV"
+    if legacy.is_dir():
+        return legacy.resolve()
+    return (repo_root / "output_gifs").resolve()
+
+
+def allowed_uids() -> set[int]:
+    uids = set(DEFAULT_ALLOWED_UIDS)
+    raw = os.environ.get("KIMIDOU_AUTHORS", "").strip()
+    if raw:
+        for item in raw.split(","):
+            part = item.strip()
+            if not part:
+                continue
+            uid_s = part.split(":", 1)[0].strip()
+            if uid_s:
+                uids.add(int(uid_s))
+    return uids
+
+
+def is_uid_allowed(uid, *, allow_any: bool = False) -> bool:
+    if allow_any or os.environ.get("KIMIDOU_ALLOW_ANY_AUTHOR", "").strip().lower() in ("1", "true", "yes"):
+        return isinstance(uid, int) and uid > 0
+    return uid in allowed_uids()
+
+
+def sanitize_filename_segment(text: str, fallback: str = "author", max_len: int = 48) -> str:
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", str(text or ""))
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._ ")
+    if not cleaned or cleaned.upper() in _WIN_RESERVED_NAMES:
+        cleaned = fallback
+    return cleaned[:max_len].rstrip("._ ") or fallback
+
+
+FINAL = resolve_final_dir(ROOT)
 
 
 def read(path):
@@ -64,7 +112,7 @@ def overlap(a, b):
     return intersection > 0.4 * min(a["end"] - a["start"], b["end"] - b["start"])
 
 
-def plan_publication(metadata, published, held, records, *, scoped=False):
+def plan_publication(metadata, published, held, records, *, scoped=False, allow_any_author=False):
     """Validate the candidate subset and build the index before copying any GIFs."""
     published = [dict(row) for row in published]
     hashes = set()
@@ -85,7 +133,8 @@ def plan_publication(metadata, published, held, records, *, scoped=False):
     for c, include_limited in records:
         bv = c.get("bvid") or c.get("BV")
         v = metadata.get(bv)
-        if v is None or v["uid"] not in (1249005795, 21084648):
+        row_allow_any = bool(allow_any_author or (v and v.get("allow_any_author")))
+        if v is None or not is_uid_allowed(v.get("uid"), allow_any=row_allow_any):
             raise ValueError(f"Unverified uploader/date: {bv}")
         if c.get("source_limited") and not include_limited:
             continue  # exceptions need an explicit consolidated decision
@@ -119,7 +168,8 @@ def plan_publication(metadata, published, held, records, *, scoped=False):
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
             raise ValueError(f"Invalid release date: {date}")
         counters[bv] += 1
-        filename = f"{date}_{v['author']}_{bv}_{counters[bv]:02d}.gif"
+        safe_author = sanitize_filename_segment(v["author"], fallback=f"UID_{v['uid']}")
+        filename = f"{date}_{safe_author}_{bv}_{counters[bv]:02d}.gif"
         output = FINAL / filename
         if output.exists():
             raise FileExistsError(output)
@@ -138,6 +188,7 @@ def plan_publication(metadata, published, held, records, *, scoped=False):
 
 def copy_planned_gif(row, final):
     """Use a sibling staging file and refuse to overwrite a different existing GIF."""
+    final.mkdir(parents=True, exist_ok=True)
     output = final / row["filename"]
     if output.exists():
         if sha(output) != row["gif_sha256"]:
@@ -159,7 +210,7 @@ def main():
         published = read(path) if path.exists() else []
         hold_path = BASE / "quality_hold.json"
         held = read(hold_path) if hold_path.exists() else []
-        FINAL.mkdir(exist_ok=True)
+        FINAL.mkdir(parents=True, exist_ok=True)
         records = ((c, p.parent.name == "root") for p in sorted(BASE.glob("*/records.json")) for c in read(p).get("clips", []))
         published, copies, skipped = plan_publication(metadata, published, held, records)
         for row in copies:

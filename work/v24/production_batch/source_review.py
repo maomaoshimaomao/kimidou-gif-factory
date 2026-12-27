@@ -34,7 +34,9 @@ def luma_80x80(frame):
         plane = frame.planes[0]
         arr = np.frombuffer(plane, dtype=np.uint8).reshape(plane.height, plane.line_size)[:, :plane.width]
         gray = cv2.resize(arr, (80, 80), interpolation=cv2.INTER_AREA).astype(np.int16)
-        scale = (255.0 / 219.0) if fmt in _TV_LUMA_FORMATS else 1.0
+        color_range = getattr(frame, "color_range", None)
+        is_full_range = (color_range == 2) or (fmt not in _TV_LUMA_FORMATS)
+        scale = 1.0 if is_full_range else (255.0 / 219.0)
         return gray, scale
     return frame.reformat(width=80, height=80, format="gray").to_ndarray().astype(np.int16), 1.0
 
@@ -244,6 +246,9 @@ def record(review_dir, row, data, note, accepted):
         if (Path(audit["source"]).resolve() != Path(row["raw"]).resolve() or not gif.is_file()
                 or not (folder / "visual_evidence").is_dir() or int(frame_count) != audit["gif"]["decoded_frames"]):
             raise ValueError("Acceptance must match the reviewed output and its actual decoded frame count")
+        with Image.open(gif) as im:
+            if im.n_frames != int(frame_count) or im.n_frames < 2:
+                raise ValueError(f"Actual GIF frame count mismatch for {gif}")
         clips.append(dict(bvid=bvid, start=audit["start"], end=audit["end"],
                           crop=audit["crop"], category=category, gif=str(gif.resolve()),
                           reviewed_gif_frames=int(frame_count), note=verdict))
@@ -253,19 +258,35 @@ def record(review_dir, row, data, note, accepted):
                                    source_frames=row["decoded_frames"], actual_gif_reviewed=bool(clips),
                                    overview_frames_read=len(data["overview_indices"]), note=note)
     results["clips"] = [clip for clip in results["clips"] if clip["bvid"] != bvid] + clips
-    staged = videos.with_suffix(".tmp")
+    staged = videos.with_name(f"{videos.name}.{os.getpid()}.tmp")
     staged.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     staged.replace(videos)
     return dict(reviewed_sources=len(results["videos"]), accepted_clips=len(results["clips"]))
 
 
+def _is_safe_label(label: str, *, allow_overview: bool = False) -> bool:
+    if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", label):
+        return False
+    if label == "source_review":
+        return False
+    if not allow_overview and (label == "overview" or label.startswith("overview_")):
+        return False
+    return True
+
+
 def _resolve_verified_source(round_id: int, bvid: str):
+    if str(BASE) not in sys.path:
+        sys.path.insert(0, str(BASE))
+    from publish_batch import is_uid_allowed
+
     if not re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid):
         raise ValueError(f"Invalid Bilibili video ID: {bvid}")
     root = BASE / f"resume_round{round_id}"
     catalog = json.loads((root / "verified_catalog.json").read_text(encoding="utf-8-sig"))
     row = next((entry for entry in catalog["videos"] if entry["bvid"] == bvid), None)
-    if not row or not (row["complete"] and row["native_pts_strict"] and row["download"] == 1):
+    allow_any = bool(catalog.get("allow_any_author") or (row and row.get("allow_any_author")))
+    if not row or not is_uid_allowed(row.get("uid"), allow_any=allow_any) or not (
+            row["complete"] and row["native_pts_strict"] and row["download"] == 1):
         raise ValueError(f"Verified complete downloadable source required for {bvid}")
     source = (root / "raw" / f"{bvid}.mp4").resolve(strict=True)
     if source != Path(row["raw"]).resolve() or source.stat().st_size != row["bytes"]:
@@ -362,6 +383,17 @@ def batch_focus_jobs(review_dir: Path, round_id: int, jobs: list[dict], *, worke
     """Build focus contact sheets concurrently for multiple clips in a round."""
     review_root = Path(review_dir).resolve()
     workers = max(1, min(4, int(workers)))
+    seen_targets: set[tuple[str, str]] = set()
+    for job in jobs:
+        bvid = job["bvid"]
+        label = job.get("label", "a")
+        if not _is_safe_label(label, allow_overview=False):
+            raise ValueError(f"Unsafe focus label for {bvid}: {label!r}")
+        key = (bvid, label)
+        if key in seen_targets:
+            raise ValueError(f"Duplicate focus target in batch: {bvid}/{label}")
+        seen_targets.add(key)
+
     preloaded = {}
     for job in jobs:
         bvid = job["bvid"]
@@ -373,12 +405,15 @@ def batch_focus_jobs(review_dir: Path, round_id: int, jobs: list[dict], *, worke
     def _run_one(job: dict) -> dict:
         bvid = job["bvid"]
         label = job.get("label", "a")
+        start, end = float(job["start"]), float(job["end"])
+        if not (0 <= start < end < math.inf):
+            raise ValueError(f"Ordered finite interval required for {bvid}/{label}")
         rate = float(job.get("rate", 10))
         if not (0 < rate <= 60):
             raise ValueError(f"Review rate must be in (0, 60] for {bvid}/{label}")
         source, times = preloaded[bvid]
         dest = review_root / bvid / "source_review"
-        pages, count = focus(source, dest, label, times, float(job["start"]), float(job["end"]), rate)
+        pages, count = focus(source, dest, label, times, start, end, rate)
         return dict(ok=True, bvid=bvid, label=label, pages=pages, images=count)
 
     results = []
@@ -398,6 +433,17 @@ def batch_render_jobs(review_dir: Path, round_id: int, jobs: list[dict], *, work
     """Render multiple GIF clips concurrently in a single process (GIL released in FFmpeg/PyAV/OpenCV)."""
     review_root = Path(review_dir).resolve()
     workers = max(1, min(4, int(workers)))
+    seen_targets: set[tuple[str, str]] = set()
+    for job in jobs:
+        bvid = job["bvid"]
+        label = job.get("label", "final_01")
+        if not _is_safe_label(label, allow_overview=True):
+            raise ValueError(f"Unsafe render label for {bvid}: {label!r}")
+        key = (bvid, label)
+        if key in seen_targets:
+            raise ValueError(f"Duplicate render target in batch: {bvid}/{label}")
+        seen_targets.add(key)
+
     preloaded = {}
     for job in jobs:
         bvid = job["bvid"]
@@ -471,7 +517,12 @@ def main():
     root = BASE / f"resume_round{args.round}"
     catalog = json.loads((root / "verified_catalog.json").read_text(encoding="utf-8-sig"))
     row = next((entry for entry in catalog["videos"] if entry["bvid"] == args.bvid), None)
-    if not row or row["uid"] not in (1249005795, 21084648) or not (
+    if str(BASE) not in sys.path:
+        sys.path.insert(0, str(BASE))
+    from publish_batch import is_uid_allowed
+
+    allow_any = bool(catalog.get("allow_any_author") or (row and row.get("allow_any_author")))
+    if not row or not is_uid_allowed(row.get("uid"), allow_any=allow_any) or not (
             row["complete"] and row["native_pts_strict"] and row["download"] == 1):
         parser.error("A verified complete downloadable source is required")
     source = (root / "raw" / f"{args.bvid}.mp4").resolve(strict=True)
